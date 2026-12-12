@@ -36,6 +36,7 @@ data class AppearanceSettings(
     val episodePosterMode: EpisodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL,
     val focusGlow: Boolean = true,
     val showHeroSection: Boolean = true,
+    val showHomeArtwork: Boolean = false,
     val visualEffects: VisualEffects = VisualEffects.AUTO,
     /** Null: never chosen, the car's default ([AppSettings.automotiveUiScale]). */
     val automotiveUiScale: Double? = null,
@@ -45,7 +46,7 @@ data class AppearanceSettings(
             AppSettings.themeMode, AppSettings.customThemePalette, AppSettings.forceTvMode, AppSettings.showNavBarLabels,
             AppSettings.alwaysKeepSidebarOpen, AppSettings.showExploreTab, AppSettings.startupSection, AppSettings.gridSpacing,
             AppSettings.libraryDensity, AppSettings.viewMode, AppSettings.episodePosterMode, AppSettings.focusGlow,
-            AppSettings.showHeroSection, AppSettings.visualEffects, AppSettings.automotiveUiScale,
+            AppSettings.showHeroSection, AppSettings.showHomeArtwork, AppSettings.visualEffects, AppSettings.automotiveUiScale,
         )
 
         /** The stored settings now and after every change. */
@@ -69,6 +70,7 @@ data class AppearanceSettings(
             episodePosterMode = values[AppSettings.episodePosterMode],
             focusGlow = values[AppSettings.focusGlow],
             showHeroSection = values[AppSettings.showHeroSection],
+            showHomeArtwork = values[AppSettings.showHomeArtwork],
             visualEffects = values[AppSettings.visualEffects],
             automotiveUiScale = values[AppSettings.automotiveUiScale],
         )
@@ -89,6 +91,7 @@ data class Appearance(
     val episodeThumbnails: Boolean,
     val focusGlow: Boolean,
     val showHeroSection: Boolean,
+    val showHomeArtwork: Boolean,
     val showNavBarLabels: Boolean,
     val alwaysKeepSidebarOpen: Boolean,
     /** The visual effects tier the user picked; Auto leaves it to the hardware (`ArtworkDisplay.of`). */
@@ -120,6 +123,7 @@ data class Appearance(
                 episodeThumbnails = settings.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL,
                 focusGlow = settings.focusGlow,
                 showHeroSection = settings.showHeroSection,
+                showHomeArtwork = settings.showHomeArtwork,
                 showNavBarLabels = settings.showNavBarLabels,
                 alwaysKeepSidebarOpen = settings.alwaysKeepSidebarOpen,
                 visualEffects = settings.visualEffects,

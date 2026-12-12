@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Staffel- und Folgennummer auf Folgenkarten anzeigen",
     "showSeasonPostersOnTabs": "Staffelposter auf Tabs anzeigen",
     "showSeasonPostersOnTabsDescription": "Poster jeder Staffel über ihrem Tab anzeigen",
+    "showHomeArtwork": "Titelbild auf der Startseite anzeigen",
+    "showHomeArtworkDescription": "Bild, Logo und Beschreibung des ausgewählten Titels über der ersten Reihe anzeigen",
     "visualEffects": "Visuelle Effekte",
     "visualEffectsAuto": "Automatisch",
     "visualEffectsAutoDescription": "Effekte auf leistungsschwachen Geräten automatisch reduzieren",

@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Бөлім карточкаларында маусым мен бөлім нөмірін көрсету",
     "showSeasonPostersOnTabs": "Қойындыларда маусым постерлерін көрсету",
     "showSeasonPostersOnTabsDescription": "Әр маусымның постерін өз бөлімінің үстінде көрсету",
+    "showHomeArtwork": "Басты бетте суретті көрсету",
+    "showHomeArtworkDescription": "Таңдалған атаудың суретін, логотипін және сипаттамасын бірінші қатардың үстінде көрсету",
     "visualEffects": "Визуалды эффектілер",
     "visualEffectsAuto": "Автоматты",
     "visualEffectsAutoDescription": "Әлсіз құрылғыларда эффектілерді автоматты түрде азайту",

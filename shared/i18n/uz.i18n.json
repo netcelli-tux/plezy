@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Qism kartochkalarida mavsum va qism raqamini koʻrsatish",
     "showSeasonPostersOnTabs": "Varaqlarda mavsum posterlarini koʻrsatish",
     "showSeasonPostersOnTabsDescription": "Har bir mavsum posterini oʻz boʻlimida koʻrsatish",
+    "showHomeArtwork": "Bosh sahifada rasmni koʻrsatish",
+    "showHomeArtworkDescription": "Tanlangan nomning rasmi, logotipi va tavsifini birinchi qator ustida koʻrsatish",
     "visualEffects": "Vizual effektlar",
     "visualEffectsAuto": "Avtomatik",
     "visualEffectsAutoDescription": "Kuchsiz qurilmalarda effektlarni avtomatik kamaytirish",

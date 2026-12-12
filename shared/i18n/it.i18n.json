@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Mostra il numero della stagione e dell'episodio sulle schede degli episodi",
     "showSeasonPostersOnTabs": "Mostra i poster delle stagioni nelle schede",
     "showSeasonPostersOnTabsDescription": "Mostra il poster di ogni stagione sopra la sua scheda",
+    "showHomeArtwork": "Mostra immagine nella Home",
+    "showHomeArtworkDescription": "Mostra l’immagine, il logo e la trama del titolo selezionato sopra la prima riga",
     "visualEffects": "Effetti visivi",
     "visualEffectsAuto": "Automatico",
     "visualEffectsAutoDescription": "Riduci automaticamente gli effetti sui dispositivi poco potenti",

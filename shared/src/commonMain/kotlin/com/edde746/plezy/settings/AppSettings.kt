@@ -149,6 +149,8 @@ object AppSettings {
 
     val showHeroSection = bool("show_hero_section", true, R_E)
 
+    /** Home on Apple TV shows the focused title's artwork, logo, facts and summary above its first row. */
+    val showHomeArtwork = bool("show_home_artwork", false, R_E)
     /** Read by nothing; stored only so settings files written with it round-trip. */
     val tvFullCardLayout = bool("tv_full_card_layout", false, E)
     val focusGlow = bool("focus_glow", true, E)
@@ -533,7 +535,7 @@ object AppSettings {
             enableDebugLogging, crashReporting, startupSection, appLocale, requireProfileSelectionOnOpen, forceTvMode,
             visualEffects, autoCheckUpdatesOnStartup, startInFullscreen, enableDiscordRpc, allowCasting,
             watchPartyRelayUrl, themeMode, customThemePalette, viewMode, libraryDensity,
-            gridSpacing, automotiveUiScale, showHeroSection, tvFullCardLayout, focusGlow, useGlobalHubs,
+            gridSpacing, automotiveUiScale, showHeroSection, showHomeArtwork, tvFullCardLayout, focusGlow, useGlobalHubs,
             showServerNameOnHubs, groupLibrariesByServer, showExploreTab, alwaysKeepSidebarOpen,
             showUnwatchedCount, showWatchedIndicators, showEpisodeNumberOnCards,
             showSeasonPostersOnTabs, hideSpoilers, showNavBarLabels, tvCornerSpotlightBackdrop, liveTvDefaultFavorites,

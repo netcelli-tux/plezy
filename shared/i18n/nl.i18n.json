@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Toon seizoen- en afleveringsnummer op afleveringskaarten",
     "showSeasonPostersOnTabs": "Toon seizoensposters op tabbladen",
     "showSeasonPostersOnTabsDescription": "Toon de poster van elk seizoen boven het tabblad",
+    "showHomeArtwork": "Afbeelding op startscherm tonen",
+    "showHomeArtworkDescription": "Toon de afbeelding, het logo en de samenvatting van de geselecteerde titel boven de eerste rij",
     "visualEffects": "Visuele effecten",
     "visualEffectsAuto": "Automatisch",
     "visualEffectsAutoDescription": "Effecten automatisch verminderen op tragere apparaten",
