@@ -176,11 +176,13 @@ struct AccountOptionRow<Leading: View>: View {
     @ViewBuilder let leading: () -> Leading
     let action: () -> Void
 
+    @Environment(\.settingsBesidePane) private var besidePane
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 16) {
                 leading().frame(width: 32)
-                SettingsRowText(title: title, subtitle: subtitle)
+                SettingsRowText(title: title, subtitle: besidePane ? nil : subtitle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if let detail {
                     Text(detail).font(.subheadline).mutedForeground()
@@ -193,6 +195,7 @@ struct AccountOptionRow<Leading: View>: View {
             .contentShape(Rectangle())
         }
         .formRowButtonStyle()
+        .settingsDescription(subtitle)
         .disabled(!enabled)
         .accessibilityIdentifier(id)
     }
