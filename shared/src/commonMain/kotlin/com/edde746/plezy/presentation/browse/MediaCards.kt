@@ -70,6 +70,7 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         logo = Artwork.of(client, clearLogoPath, ImageKind.HERO_LOGO),
         summary = if (spoiler) null else summary?.takeIf { it.isNotBlank() },
         metadata = heroMetadata(),
+        contentRating = contentRating?.let(::formatContentRating)?.takeIf { it.isNotEmpty() },
         watched = showsWatched(options),
         progress = if (hasActiveProgress && offset != null && duration != null && duration > 0) offset.toDouble() / duration else null,
         unwatchedCount = if (options.showUnwatchedCount && !kind.isMusic) unwatchedCount ?: 0 else 0,
