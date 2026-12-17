@@ -142,6 +142,8 @@ struct RemoteSwipe: UIViewRepresentable {
         /// The arrow a Select going down on the touch surface's edge stands for, until it comes up.
         private var edgeClick: InputKey?
         private var edge: Bool?
+        /// The edge the finger last lifted off, and when: a tap on the surface reports its Select only after the lift.
+        private var lifted: (edge: Bool, at: ContinuousClock.Instant)?
         private var remotes: [GCMicroGamepad] = []
         private var connections: NSObjectProtocol?
 
@@ -205,7 +207,8 @@ struct RemoteSwipe: UIViewRepresentable {
             case .rightArrow: key = .right
             case .select:
                 if down {
-                    guard skips, let edge, store?.timeline.value.scrub == nil else { return false }
+                    let tapped = lifted.flatMap { ContinuousClock.now - $0.at < Self.tapLift ? $0.edge : nil }
+                    guard skips, let edge = edge ?? tapped, store?.timeline.value.scrub == nil else { return false }
                     edgeClick = edge ? .right : .left
                 }
                 guard let edgeClick else { return false }
@@ -234,6 +237,10 @@ struct RemoteSwipe: UIViewRepresentable {
         /// UIKit's long press (`UILongPressGestureRecognizer.minimumPressDuration`'s default).
         private static let longPress = Duration.milliseconds(500)
 
+        /// How long after the finger lifts off an edge a Select still counts as a tap there (a remote without a touch
+        /// surface, or the Remote app, reports no touch, so a later Select pauses as ever).
+        private static let tapLift = Duration.milliseconds(500)
+
         /// The Siri Remotes (micro gamepads) report where the finger is on the surface while the player shows, there
         /// and as they connect.
         func watchRemotes() {
@@ -256,6 +263,7 @@ struct RemoteSwipe: UIViewRepresentable {
 
         private func touched(x: Float, y: Float) {
             let edge = RemoteSurface.shared.edge(x: x, y: y)?.boolValue
+            if x != 0 || y != 0 { lifted = nil } else if let left = self.edge { lifted = (left, .now) }
             guard edge != self.edge else { return }
             self.edge = edge
             onEdge?(edge)
@@ -272,6 +280,7 @@ struct RemoteSwipe: UIViewRepresentable {
             connections = nil
             held = nil
             edgeClick = nil
+            lifted = nil
             holding?.cancel()
         }
 
