@@ -220,7 +220,7 @@ targets:
         DEVELOPMENT_TEAM: G88U5B5783
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
-        CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-iOS.entitlements
+        # my-custom: no multicast entitlement (Plezy-iOS.entitlements); team 96TVJP4R5B lacks Apple's grant.
     scheme:
       testTargets: [Plezy-iOS-UITests]
 
