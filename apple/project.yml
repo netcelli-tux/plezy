@@ -328,6 +328,15 @@ targets:
         # keep theirs in their own containers on each device.
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: com.edde746.plezy.dev
+        # my-custom: sign the Release build (Xcode's direct distribution) with my team's Developer ID, in the hardened
+        # runtime with the release's entitlements: the archive is development-signed, and the developer-id export re-signs and
+        # notarizes it. Upstream's workflow signs it by hand after building instead.
+        Release:
+          DEVELOPMENT_TEAM: 96TVJP4R5B
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: Apple Development
+          ENABLE_HARDENED_RUNTIME: YES
+          CODE_SIGN_ENTITLEMENTS: Plezy/AppKit/Plezy-macOS.entitlements
     scheme:
       testTargets: [Plezy-macOS-UITests]
 
