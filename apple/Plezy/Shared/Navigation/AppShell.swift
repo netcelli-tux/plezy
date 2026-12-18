@@ -23,7 +23,8 @@ import PlezyKit
 ///   profile at its bottom, whose menu holds Settings (no row of its own), which Always Keep Sidebar Open keeps shown;
 ///   the toolbar is compact (the window's `unifiedCompact` style) and holds navigation only.
 /// - Apple TV: the system sidebar (`sidebarAdaptable`), folded to the shown page's name at its top leading corner: the
-///   destinations but Libraries, Search last, then the libraries as iPad's sidebar lists them, each its own page.
+///   destinations but Libraries, Search last, then the libraries as iPad's sidebar lists them, each its own page. From
+///   tvOS 27 the open sidebar's head holds the running profile and the time (`TVSidebarHeader`).
 ///
 /// A stack with no top-level destination (the sign-in, the required profile picker, a `--dev-open` start on another
 /// screen) shows its screens without the chrome: the root switch between signing in and the running app. Offline, the
@@ -661,6 +662,7 @@ struct AppShell: View {
         #endif
         #if os(tvOS)
         .tabViewStyle(.sidebarAdaptable)
+        .modifier(TVSidebarHeader(app: app))
         .environment(\.sidebarLibraryPicks, libraryPicks)
         .environment(\.shellSafeTop, shellSafeTop)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
@@ -1084,6 +1086,30 @@ private struct LibrarySelectionWatch: ViewModifier {
 }
 
 #if os(tvOS)
+/// The head of Apple TV's open sidebar, as the TV app's: the running profile, whose menu switches it (`ProfileHeader`),
+/// and the time. The system's sidebar header is tvOS 27's; before it, none.
+private struct TVSidebarHeader: ViewModifier {
+    let app: AppModel
+
+    func body(content: Content) -> some View {
+        if #available(tvOS 27, *) {
+            content.tabViewSidebarHeader {
+                HStack {
+                    ProfileHeader(app: app)
+                    Spacer(minLength: 16)
+                    TimelineView(.everyMinute) { context in
+                        Text(context.date, format: .dateTime.hour().minute())
+                            .font(.headline)
+                            .foregroundStyle(Palette.onSurfaceVariant)
+                    }
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Apple TV's Now Playing tab: the track playing and a button that opens Now Playing.
 private struct NowPlayingTabPage: View {
     let music: MusicChromeModel
