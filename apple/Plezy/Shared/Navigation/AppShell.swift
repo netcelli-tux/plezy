@@ -23,7 +23,7 @@ import PlezyKit
 ///   profile at its bottom, whose menu holds Settings (no row of its own), which Always Keep Sidebar Open keeps shown;
 ///   the toolbar is compact (the window's `unifiedCompact` style) and holds navigation only.
 /// - Apple TV: the system sidebar (`sidebarAdaptable`), folded to the shown page's name at its top leading corner: the
-///   destinations but Libraries, Search last, then the libraries as iPad's sidebar lists them, each its own page. From
+///   destinations but Libraries, Search first, then the libraries as iPad's sidebar lists them, each its own page. From
 ///   tvOS 27 the open sidebar's head holds the running profile and the time (`TVSidebarHeader`).
 ///
 /// A stack with no top-level destination (the sign-in, the required profile picker, a `--dev-open` start on another
@@ -584,16 +584,12 @@ struct AppShell: View {
         let held = profileHeld(shell)
         let sidebarOnly = sidebarOnly(shell)
         let selection = selectionBinding(shell, screens: screens)
-        // The search role's tab is declared last (`destinationTab`), as Apple TV's is, the bar's trailing end.
+        // The search role's tab is declared last (`destinationTab`), the bar's trailing end.
+        let searchLast = searchRole != nil && shell.destinations.contains(.search) && !held.contains(.search)
         #if os(tvOS)
-        let searchAtEnd = true
-        #else
-        let searchAtEnd = searchRole != nil
-        #endif
-        let searchLast = searchAtEnd && shell.destinations.contains(.search) && !held.contains(.search)
-        #if os(tvOS)
-        // Apple TV's sidebar lists the libraries themselves (`librarySections`): no Libraries row.
-        let rows = shell.destinations.filter { $0 != .libraries }
+        // Apple TV's sidebar starts with Search, as the TV app's does, and lists the libraries themselves
+        // (`librarySections`): no Libraries row.
+        let rows = shell.destinations.filter { $0 == .search } + shell.destinations.filter { $0 != .search && $0 != .libraries }
         #else
         let rows = shell.destinations
         #endif
@@ -715,7 +711,7 @@ struct AppShell: View {
     /// other tabs, where the system's search field (Search's `searchable`) docks in the bar as the tab shows. Before
     /// iOS 26 the search tab is a tab like the others. On iPad the magnifying glass alone at the floating bar's trailing
     /// end, and the sidebar's last destination; Search's page keeps its own field (`SystemSearchField.shown`). None on
-    /// Apple TV, whose Search is declared last all the same (`tabs`).
+    /// Apple TV, whose Search is the sidebar's first row (`tabs`).
     @available(iOS 18, *)
     private static var searchRole: TabRole? {
         #if os(iOS)
