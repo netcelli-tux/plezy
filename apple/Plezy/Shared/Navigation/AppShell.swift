@@ -1128,7 +1128,7 @@ extension TopLevelDestination {
     /// This destination's SF Symbol in the tab bar and the sidebar.
     var systemImage: String {
         switch self {
-        case .home: "house"
+        case .home: "play.house"
         case .libraries: "books.vertical"
         case .liveTv: "tv"
         case .downloads: "arrow.down.circle"
