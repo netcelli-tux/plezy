@@ -8,9 +8,17 @@ import UIKit.UIGestureRecognizerSubclass
 /// A remote button as a key press and release (tvOS reports buttons whole, without repeats).
 @MainActor
 enum RemotePress {
+    /// The last Select to go down was an edge click or tap `RemoteSwipe` took as a skip. Claiming it cancels a click
+    /// for the video layer's button, but a tap's press begins and ends at once, so the button still fires for it.
+    static var selectTaken = false
+
     /// Whether the store's keymap used the press.
     @discardableResult
     static func send(_ key: InputKey, to store: PlayerStore) -> Bool {
+        if key == .select, selectTaken {
+            selectTaken = false
+            return true
+        }
         let handled = store.onInput(event: InputEventKeyDown(key: key, modifiers: KeyModifiers.companion.NONE, repeat: false, source: .remote))
         _ = store.onInput(event: InputEventKeyUp(key: key))
         return handled
@@ -207,9 +215,11 @@ struct RemoteSwipe: UIViewRepresentable {
             case .rightArrow: key = .right
             case .select:
                 if down {
+                    RemotePress.selectTaken = false
                     let tapped = lifted.flatMap { ContinuousClock.now - $0.at < Self.tapLift ? $0.edge : nil }
                     guard skips, let edge = edge ?? tapped, store?.timeline.value.scrub == nil else { return false }
                     edgeClick = edge ? .right : .left
+                    RemotePress.selectTaken = true
                 }
                 guard let edgeClick else { return false }
                 key = edgeClick
@@ -281,6 +291,7 @@ struct RemoteSwipe: UIViewRepresentable {
             held = nil
             edgeClick = nil
             lifted = nil
+            RemotePress.selectTaken = false
             holding?.cancel()
         }
 
