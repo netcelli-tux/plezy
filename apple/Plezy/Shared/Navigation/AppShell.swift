@@ -24,7 +24,7 @@ import PlezyKit
 ///   the toolbar is compact (the window's `unifiedCompact` style) and holds navigation only.
 /// - Apple TV: the system sidebar (`sidebarAdaptable`), folded to the shown page's name at its top leading corner: the
 ///   destinations but Libraries, Search first, then the libraries as iPad's sidebar lists them, each its own page. From
-///   tvOS 27 the open sidebar's head holds the running profile and the time (`TVSidebarHeader`).
+///   tvOS 27 the open sidebar's head holds the running profile and the time (`TabSection` header).
 ///
 /// A stack with no top-level destination (the sign-in, the required profile picker, a `--dev-open` start on another
 /// screen) shows its screens without the chrome: the root switch between signing in and the running app. Offline, the
@@ -594,10 +594,49 @@ struct AppShell: View {
         let rows = shell.destinations
         #endif
         return TabView(selection: selection) {
+            #if os(tvOS)
+            // A single section whose header is the running profile and the time, as the TV app's sidebar.
+            TabSection {
+                ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
+                    destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
+                }
+                if music.state.state.railItem {
+                    Tab(value: ShellTab.nowPlaying) {
+                        NowPlayingTabPage(music: music)
+                    } label: {
+                        Label(T.shared.music.nowPlaying, systemImage: "waveform")
+                    }
+                    .accessibilityIdentifier("nav.nowPlaying")
+                }
+                if app.cast.senderState.state.casting {
+                    Tab(value: ShellTab.casting) {
+                        CastTabPage(cast: app.cast)
+                    } label: {
+                        Label(T.shared.cast.title, systemImage: "airplayvideo")
+                    }
+                    .accessibilityIdentifier("nav.casting")
+                }
+                if searchLast {
+                    destinationTab(.search, role: searchRole, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
+                }
+                if let libraries, shell.destinations.contains(.libraries) {
+                    librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
+                }
+            } header: {
+                HStack {
+                    ProfileHeader(app: app)
+                    Spacer(minLength: 16)
+                    TimelineView(.everyMinute) { context in
+                        Text(context.date, format: .dateTime.hour().minute())
+                            .font(.headline)
+                            .foregroundStyle(Palette.onSurfaceVariant)
+                    }
+                }
+            }
+            #else
             ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
                 destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
             }
-            #if os(iOS)
             if let first = held.first {
                 Tab(value: ShellTab.profile) {
                     tabPage(held.contains(shell.selected) ? shell.selected : first, shell: shell, screens: screens, host: host, tab: .profile, held: held)
@@ -608,37 +647,10 @@ struct AppShell: View {
                 .accessibilityLabel(Text(T.shared.navigation.profileMenu(name: profileTitle)))
                 .accessibilityValue(Text(shell.offline ? T.shared.downloads.syncRuleOffline : ""))
             }
-            #endif
-            #if os(tvOS)
-            // A TV has no mini-player: while music plays, a Now Playing tab, whose page opens Now Playing.
-            if music.state.state.railItem {
-                Tab(value: ShellTab.nowPlaying) {
-                    NowPlayingTabPage(music: music)
-                } label: {
-                    Label(T.shared.music.nowPlaying, systemImage: "waveform")
-                }
-                .accessibilityIdentifier("nav.nowPlaying")
-            }
-            // A TV has no cast bar: while this device casts, a Casting tab with the controls.
-            if app.cast.senderState.state.casting {
-                Tab(value: ShellTab.casting) {
-                    CastTabPage(cast: app.cast)
-                } label: {
-                    Label(T.shared.cast.title, systemImage: "airplayvideo")
-                }
-                .accessibilityIdentifier("nav.casting")
-            }
-            #endif
             if searchLast {
                 destinationTab(.search, role: searchRole, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
             }
-            #if os(iOS)
-            // iPad's sidebar alone: iPhone's bar leaves what it has no place for to the profile's tab.
             if let libraries, shell.destinations.contains(.libraries), UIDevice.current.userInterfaceIdiom == .pad {
-                librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
-            }
-            #elseif os(tvOS)
-            if let libraries, shell.destinations.contains(.libraries) {
                 librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
             }
             #endif
@@ -658,7 +670,6 @@ struct AppShell: View {
         #endif
         #if os(tvOS)
         .tabViewStyle(.sidebarAdaptable)
-        .modifier(TVSidebarHeader(app: app))
         .environment(\.sidebarLibraryPicks, libraryPicks)
         .environment(\.shellSafeTop, shellSafeTop)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
@@ -1082,30 +1093,6 @@ private struct LibrarySelectionWatch: ViewModifier {
 }
 
 #if os(tvOS)
-/// The head of Apple TV's open sidebar, as the TV app's: the running profile, whose menu switches it (`ProfileHeader`),
-/// and the time. The system's sidebar header is tvOS 27's; before it, none.
-private struct TVSidebarHeader: ViewModifier {
-    let app: AppModel
-
-    func body(content: Content) -> some View {
-        if #available(tvOS 27, *) {
-            content.tabViewSidebarHeader {
-                HStack {
-                    ProfileHeader(app: app)
-                    Spacer(minLength: 16)
-                    TimelineView(.everyMinute) { context in
-                        Text(context.date, format: .dateTime.hour().minute())
-                            .font(.headline)
-                            .foregroundStyle(Palette.onSurfaceVariant)
-                    }
-                }
-            }
-        } else {
-            content
-        }
-    }
-}
-
 /// Apple TV's Now Playing tab: the track playing and a button that opens Now Playing.
 private struct NowPlayingTabPage: View {
     let music: MusicChromeModel
