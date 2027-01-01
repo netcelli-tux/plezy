@@ -623,15 +623,17 @@ struct AppShell: View {
                     librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
                 }
             } header: {
-                HStack {
-                    ProfileHeader(app: app)
-                    Spacer(minLength: 16)
+                let name = app.userMenu.now.active?.name ?? T.shared.profiles.sectionTitle
+                Label {
                     TimelineView(.everyMinute) { context in
-                        Text(context.date, format: .dateTime.hour().minute())
+                        (Text(name) + Text("  ") + Text(context.date, format: .dateTime.hour().minute()).foregroundColor(Palette.onSurfaceVariant))
                             .font(.headline)
-                            .foregroundStyle(Palette.onSurfaceVariant)
+                            .lineLimit(1)
                     }
+                } icon: {
+                    Image(systemName: "person.crop.circle.fill")
                 }
+                .foregroundStyle(Palette.onBackground)
             }
             #else
             ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
