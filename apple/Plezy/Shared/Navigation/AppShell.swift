@@ -1,3 +1,4 @@
+import Nuke
 import SwiftUI
 import PlezyKit
 
@@ -96,6 +97,8 @@ struct AppShell: View {
     @State private var libraryPicks = 0
     /// The tab view's own top safe area (`shellSafeTop`).
     @State private var shellSafeTop: CGFloat = 0
+    /// The running profile's avatar for the sidebar header, loaded with Nuke and rendered as a circle.
+    @State private var sidebarAvatar: UIImage?
     #endif
 
     init(app: AppModel) {
@@ -595,7 +598,7 @@ struct AppShell: View {
         #endif
         return TabView(selection: selection) {
             #if os(tvOS)
-            // A single section whose header is the running profile and the time, as the TV app's sidebar.
+            // A section whose header is the running profile and the time, as the TV app's sidebar.
             TabSection {
                 ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
                     destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
@@ -619,9 +622,6 @@ struct AppShell: View {
                 if searchLast {
                     destinationTab(.search, role: searchRole, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
                 }
-                if let libraries, shell.destinations.contains(.libraries) {
-                    librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
-                }
             } header: {
                 let name = app.userMenu.now.active?.name ?? T.shared.profiles.sectionTitle
                 Label {
@@ -631,9 +631,12 @@ struct AppShell: View {
                             .lineLimit(1)
                     }
                 } icon: {
-                    Image(systemName: "person.crop.circle.fill")
+                    Image(uiImage: sidebarAvatar ?? UIImage(systemName: "person.crop.circle.fill")!)
                 }
                 .foregroundStyle(Palette.onBackground)
+            }
+            if let libraries, shell.destinations.contains(.libraries) {
+                librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
             }
             #else
             ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
@@ -675,6 +678,19 @@ struct AppShell: View {
         .environment(\.sidebarLibraryPicks, libraryPicks)
         .environment(\.shellSafeTop, shellSafeTop)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
+        .task(id: app.userMenu.now.active?.avatarUrl) {
+            guard let urlStr = app.userMenu.now.active?.avatarUrl, let url = URL(string: urlStr) else {
+                sidebarAvatar = nil
+                return
+            }
+            guard let full = try? await ImagePipeline.shared.image(for: url) else { return }
+            let side: CGFloat = 28
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+            sidebarAvatar = renderer.image { _ in
+                UIBezierPath(ovalIn: CGRect(origin: .zero, size: CGSize(width: side, height: side))).addClip()
+                full.draw(in: CGRect(origin: .zero, size: CGSize(width: side, height: side)))
+            }
+        }
         #endif
         // Made anew when the destinations change (offline, online again, Explore turned on): the bar's buttons for tabs
         // added to a shown tab view carry no accessibility identifiers, and Apple TV's bar kept its selection by index,
