@@ -69,6 +69,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -242,7 +243,7 @@ class PlayerStore internal constructor(
     private var searchMessage: String? = null
     /** The result downloading: one at a time. */
     private var downloadingSubtitle: String? = null
-    private var downloadJob: Job? = null
+    private var subtitleDownload: Job? = null
     /** The search running: a newer one cancels it, so its answer never replaces the session's later results. */
     private var searchJob: Job? = null
     private var searchDebounce: Job? = null
@@ -524,8 +525,15 @@ class PlayerStore internal constructor(
 
     private val chapterItems = Memo<ChapterKey, List<ChapterItem>> { PlayerStates.chapters(it.chapters, it.images, it.current, it.canSeek) }
 
-    private val searchLanguages = Memo<Triple<String, String, String?>, List<OptionChoice>> { (code, locale, title) ->
-        SubtitleSearch.languages(code, locale) { PlayerCommand.SearchSubtitles(it, title, now = true) }
+    private val searchLanguages = Memo<LanguagesKey, List<OptionChoice>> { (code, locale, title, variants) ->
+        SubtitleSearch.languages(code, locale, variants) { PlayerCommand.SearchSubtitles(it, title, now = true) }
+    }
+
+    /** [shownHits]' narrowing of the rows by the words typed, kept while the rows, the words and the title stay. */
+    private val narrowedHits = Memo<Triple<List<SubtitleSearchHit>, String, String>, List<SubtitleSearchHit>> { (hits, typed, title) ->
+        fun words(text: String) = text.lowercase().map { if (it.isLetterOrDigit()) it else ' ' }.joinToString("").split(' ').filter(String::isNotEmpty)
+        val wanted = words(typed) - words(title).toSet()
+        hits.filter { hit -> words(hit.label).joinToString("").let { name -> wanted.all { it in name } } }
     }
 
     /** What [state] was last built with of [passing]. */
@@ -1609,7 +1617,7 @@ class PlayerStore internal constructor(
 
     /** Another item: its own search under the open sheet, and nothing left of the last one's under a closed one. */
     private fun resetSubtitleSearch() {
-        downloadJob?.cancel()
+        subtitleDownload?.cancel()
         downloadingSubtitle = null
         if (menu == PlayerMenu.SUBTITLE_SEARCH && info.subtitleSearch) return openSubtitleSearch()
         searchDebounce?.cancel()
@@ -1623,7 +1631,7 @@ class PlayerStore internal constructor(
     /** The search sheet opened: it searches at once, for the video's title, in the language kept or the viewer's own. */
     private fun openSubtitleSearch() {
         searchDebounce?.cancel()
-        searchLanguage = SubtitleSearch.language(storedSearchLanguage, T.locale)
+        searchLanguage = SubtitleSearch.language(storedSearchLanguage, T.locale, info.subtitleSearchVariants)
         searchTitle = null
         searchHits = emptyList()
         runSearch()
@@ -1631,7 +1639,8 @@ class PlayerStore internal constructor(
 
     /**
      * A new language is kept and searched at once, as is a submitted title ([PlayerCommand.SearchSubtitles.now]); an
-     * edit of the title searches once it rests for [SEARCH_DEBOUNCE].
+     * edit of the title searches once it rests for [SEARCH_DEBOUNCE]. Where the server's search takes no title, the
+     * title narrows the rows found instead ([shownHits]), and a submit searches only when there are none and none runs.
      */
     private fun searchSubtitles(command: PlayerCommand.SearchSubtitles) = update {
         val language = SubtitleSearch.code(command.language) ?: return@update
@@ -1643,6 +1652,7 @@ class PlayerStore internal constructor(
                 preferences.setSubtitleSearchLanguage(language)
                 runSearch()
             }
+            info.subtitleTitleFiltersByReleaseName && (searchHits.isNotEmpty() || searching || !command.now) -> {}
             command.now -> runSearch()
             else -> searchDebounce = scope.launch {
                 delay(SEARCH_DEBOUNCE)
@@ -1686,7 +1696,7 @@ class PlayerStore internal constructor(
     private fun downloadSubtitle(key: String) = update {
         if (downloadingSubtitle != null) return@update
         downloadingSubtitle = key
-        downloadJob = scope.launch {
+        subtitleDownload = scope.launch {
             val outcome = try {
                 session.downloadSubtitle(key)
             } catch (e: CancellationException) {
@@ -1695,6 +1705,8 @@ class PlayerStore internal constructor(
                 Log.w(TAG, e) { "The subtitle download failed" }
                 null
             }
+            // Given up as its sheet closed, it may still end (the session finishes a switch it started): unreported.
+            ensureActive()
             update {
                 downloadingSubtitle = null
                 val text = when (outcome) {
@@ -1711,6 +1723,17 @@ class PlayerStore internal constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Closing the sheet gives up its download, unreported: applied later, it would reload the video over a subtitle
+     * picked since. One whose file was found already still switches to it, silently. The server may still keep the
+     * file.
+     */
+    private fun dropSubtitleDownload() {
+        if (downloadingSubtitle == null || menu == PlayerMenu.SUBTITLE_SEARCH) return
+        subtitleDownload?.cancel()
+        downloadingSubtitle = null
     }
 
     /** The file info page loads each time it opens: every version's info, or why there is none. */
@@ -1734,19 +1757,30 @@ class PlayerStore internal constructor(
         }
     }
 
+    /**
+     * Where the server's search takes no title, the words typed narrow the rows found, each anywhere in the release name
+     * (letters and digits only); the video title's own words, which the field starts with, narrow nothing.
+     */
+    private fun shownHits(): List<SubtitleSearchHit> {
+        val typed = searchTitle
+        if (!info.subtitleTitleFiltersByReleaseName || typed.isNullOrBlank()) return searchHits
+        return narrowedHits(Triple(searchHits, typed, info.title))
+    }
+
     /** The search sheet's state, where the server has subtitle search. */
     private fun subtitleSearchState(locale: String): SubtitleSearchState? {
         if (!info.subtitleSearch || info.live) return null
-        val code = searchLanguage ?: SubtitleSearch.language(storedSearchLanguage, locale)
+        val code = searchLanguage ?: SubtitleSearch.language(storedSearchLanguage, locale, info.subtitleSearchVariants)
+        val shown = shownHits()
         return SubtitleSearchState(
             language = SubtitleSearch.name(code, locale),
             languageCode = code,
-            languages = searchLanguages(Triple(code, locale, searchTitle)),
+            languages = searchLanguages(LanguagesKey(code, locale, searchTitle, info.subtitleSearchVariants)),
             title = searchTitle ?: info.title,
             searching = searching,
-            results = searchHits.map { SubtitleResult(it.key, it.label, it.detail, PlayerCommand.DownloadSubtitle(it.key)) },
+            results = shown.map { SubtitleResult(it.key, it.label, it.detail, PlayerCommand.DownloadSubtitle(it.key)) },
             downloading = downloadingSubtitle,
-            message = searchMessage,
+            message = searchMessage ?: T.videoControls.noSubtitlesFound.takeIf { !searching && shown.isEmpty() && searchHits.isNotEmpty() },
             item = info.item?.globalKey,
         )
     }
@@ -3257,6 +3291,7 @@ class PlayerStore internal constructor(
      */
     private inline fun update(block: () -> Unit) {
         block()
+        dropSubtitleDownload()
         syncChrome()
         evaluateSkip()
         evaluateUpNext()
@@ -3612,6 +3647,8 @@ class PlayerStore internal constructor(
 
     /** The clock time a video ends at and the line that says so ([TimelineState.endsAt]). */
     private class FinishClock(val time: String, val endsAt: String)
+
+    private data class LanguagesKey(val code: String, val locale: String, val title: String?, val variants: Boolean)
 
     private data class ChapterKey(val chapters: List<Chapter>, val images: List<String?>, val current: Int, val canSeek: Boolean, val locale: String)
 

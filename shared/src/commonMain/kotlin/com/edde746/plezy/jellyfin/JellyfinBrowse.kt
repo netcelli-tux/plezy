@@ -439,6 +439,16 @@ internal class JellyfinBrowse(
         core.store?.getIfFresh(core.cacheServerId, itemCacheKey(id), PLAYBACK_METADATA_CACHE_FRESHNESS)
             ?.let { ExternalIds.fromJellyfinProviderIds(it.obj("ProviderIds")) }
 
+    /**
+     * [id]'s detail row straight from the server, written where playback reads it; unlike [fetchItem], any failure
+     * throws.
+     */
+    suspend fun fetchItemRow(id: String): JsonObject {
+        val data = core.get(core.paths.item(id), listOf("Fields" to JellyfinCore.DETAIL_FIELDS)).throwIfError().obj ?: error("no row for item $id")
+        itemWrites.withLock { writeCache(itemCacheKey(id), data) }
+        return data
+    }
+
     /** [fetchItem], but a cached detail row younger than [PLAYBACK_METADATA_CACHE_FRESHNESS] skips the round trip. */
     suspend fun fetchItemFreshCacheFirst(id: String): MediaItem? {
         try {

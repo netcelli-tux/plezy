@@ -873,7 +873,7 @@ private struct CustomSpeedControl: View {
     }
 }
 
-/// The subtitle search (Plex) in the subtitle menu's card, as its rows are: two fields, the language (a menu of the
+/// The subtitle search in the subtitle menu's card, as its rows are: two fields, the language (a menu of the
 /// languages) and the title searched, then under a divider the results, a pick of which downloads it (one at a time), or
 /// in their place the spinner or why there are none. Opening it searches; an edit of the title searches once it is
 /// submitted, a language pick at once.
