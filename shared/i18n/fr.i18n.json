@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Afficher les numéros de saison et d’épisode sur les cartes d’épisode",
     "showSeasonPostersOnTabs": "Afficher les affiches de saison sur les onglets",
     "showSeasonPostersOnTabsDescription": "Afficher l’affiche de chaque saison au-dessus de son onglet",
+    "showHomeArtwork": "Afficher l’illustration sur l’accueil",
+    "showHomeArtworkDescription": "Afficher l’illustration, le logo et le résumé du titre sélectionné au-dessus de la première rangée",
     "visualEffects": "Effets visuels",
     "visualEffectsAuto": "Automatique",
     "visualEffectsAutoDescription": "Réduire automatiquement les effets sur les appareils peu puissants",

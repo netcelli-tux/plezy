@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Bölüm kartlarında sezon ve bölüm numarasını göster",
     "showSeasonPostersOnTabs": "Sekmelerde Sezon Afişlerini Göster",
     "showSeasonPostersOnTabsDescription": "Her sezonun afişini sekmesinin üzerinde göster",
+    "showHomeArtwork": "Ana Sayfada Görseli Göster",
+    "showHomeArtworkDescription": "Seçili içeriğin görselini, logosunu ve özetini ilk satırın üzerinde göster",
     "visualEffects": "Görsel Efektler",
     "visualEffectsAuto": "Otomatik",
     "visualEffectsAutoDescription": "Düşük performanslı cihazlarda efektleri otomatik olarak azalt",

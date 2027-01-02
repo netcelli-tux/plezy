@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Seriya kartlarında mövsüm və seriya nömrəsini göstər",
     "showSeasonPostersOnTabs": "Mərhələlərdə mövsüm posterlərini göstər",
     "showSeasonPostersOnTabsDescription": "Hər mövsümün posterini öz bölməsinin üstündə göstər",
+    "showHomeArtwork": "Ana səhifədə təsviri göstər",
+    "showHomeArtworkDescription": "Seçilmiş başlığın təsvirini, loqosunu və xülasəsini birinci sıranın üstündə göstər",
     "visualEffects": "Vizual effektlər",
     "visualEffectsAuto": "Avtomatik",
     "visualEffectsAutoDescription": "Zəif cihazlarda effektləri avtomatik olaraq azalt",

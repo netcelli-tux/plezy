@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Показвай сезон и номер на епизод върху картите на епизодите",
     "showSeasonPostersOnTabs": "Показвай постери на сезоните в табовете",
     "showSeasonPostersOnTabsDescription": "Показвай постера на всеки сезон над неговия таб",
+    "showHomeArtwork": "Показване на изображение в началния екран",
+    "showHomeArtworkDescription": "Показва изображението, логото и резюмето на избраното заглавие над първия ред",
     "visualEffects": "Визуални ефекти",
     "visualEffectsAuto": "Автоматично",
     "visualEffectsAutoDescription": "Автоматично намалявай ефектите на по-слаби устройства",

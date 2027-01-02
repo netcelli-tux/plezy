@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "在单集卡片上显示季和集编号",
     "showSeasonPostersOnTabs": "在选项卡上显示季海报",
     "showSeasonPostersOnTabsDescription": "在每季标签上方显示该季海报",
+    "showHomeArtwork": "在首页显示剧照",
+    "showHomeArtworkDescription": "在第一行上方显示所选影片的剧照、徽标和简介",
     "visualEffects": "视觉效果",
     "visualEffectsAuto": "自动",
     "visualEffectsAutoDescription": "在性能较低的设备上自动减少效果",

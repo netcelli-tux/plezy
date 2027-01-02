@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Vis sæson- og episodenummer på episodekort",
     "showSeasonPostersOnTabs": "Vis sæsonplakater på faner",
     "showSeasonPostersOnTabsDescription": "Vis hver sæsons plakat over dens fane",
+    "showHomeArtwork": "Vis billede på startskærmen",
+    "showHomeArtworkDescription": "Vis den valgte titels billede, logo og resumé over den første række",
     "visualEffects": "Visuelle effekter",
     "visualEffectsAuto": "Automatisk",
     "visualEffectsAutoDescription": "Reducer automatisk effekter på enheder med lav ydeevne",

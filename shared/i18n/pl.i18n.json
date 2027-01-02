@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Pokazuj numer sezonu i odcinka na kartach odcinków",
     "showSeasonPostersOnTabs": "Pokaż plakaty sezonów na zakładkach",
     "showSeasonPostersOnTabsDescription": "Pokazuj plakat każdego sezonu nad jego zakładką",
+    "showHomeArtwork": "Pokaż grafikę na stronie głównej",
+    "showHomeArtworkDescription": "Pokazuj grafikę, logo i opis wybranego tytułu nad pierwszym rzędem",
     "visualEffects": "Efekty wizualne",
     "visualEffectsAuto": "Automatycznie",
     "visualEffectsAutoDescription": "Automatycznie ograniczaj efekty na urządzeniach o niższej wydajności",
