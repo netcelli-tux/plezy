@@ -27,8 +27,9 @@ struct Sidebar: View {
     @State private var hiddenOpen = false
     #if os(macOS)
     /// The list has the keyboard's focus (a click on a row, Tab), where Up and Down pick the row before or after the
-    /// selected one, as a selecting list's arrows do.
+    /// selected one, as a selecting list's arrows do, and Right (toward the page) and Return go into the page.
     @FocusState private var listFocused: Bool
+    @Environment(\.layoutDirection) private var layoutDirection
     #endif
 
     var body: some View {
@@ -64,6 +65,9 @@ struct Sidebar: View {
             .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                 step(press.key == .downArrow ? 1 : -1)
                 return .handled
+            }
+            .onKeyPress(keys: [layoutDirection == .leftToRight ? .rightArrow : .leftArrow, .return]) { _ in
+                ArrowFocus.shared.enterPage() ? .handled : .ignored
             }
         #else
         List(selection: Binding(get: { selection }, set: { if let tab = $0 { selection = tab } })) { listRows }
@@ -249,18 +253,10 @@ struct ProfileHeader: View {
     var body: some View {
         // The store's value itself: the sidebar a sign-in shows draws before this store's mirror has the profile.
         let state = app.userMenu.now
-        let store = app.session.userMenu
         let offline = app.shell.state.offline
         Menu {
             OfflineMenuEntry(app: app)
-            ForEach(state.leadingActions, id: \.self) { action(store, $0) }
-            ForEach(Array(state.profiles.enumerated()), id: \.offset) { index, profile in
-                Button { store.switchTo(id: profile.id) } label: {
-                    Label(profile.name, systemImage: profile.locked ? "lock.fill" : "person.crop.circle")
-                }
-                .accessibilityIdentifier("nav.profile.\(index)")
-            }
-            ForEach(state.trailingActions, id: \.self) { action(store, $0) }
+            ProfileMenuEntries(state: state, store: app.session.userMenu, probe: "nav.profile")
         } label: {
             HStack(spacing: 10) {
                 if let active = state.active {
@@ -280,18 +276,9 @@ struct ProfileHeader: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .disabled(state.switching)
         .accessibilityLabel(state.active?.name ?? T.shared.profiles.sectionTitle)
         .accessibilityValue(offline ? T.shared.downloads.syncRuleOffline : "")
         .accessibilityIdentifier("nav.profile")
-    }
-
-    private func action(_ store: UserMenuStore, _ action: UserMenuAction) -> some View {
-        let (probe, symbol) = Self.entry(action)
-        return Button(role: action == .logout ? .destructive : nil) { store.act(action: action) } label: {
-            Label(action.label, systemImage: symbol)
-        }
-        .accessibilityIdentifier("nav.profile.\(probe)")
     }
 
     /// An action's identifier suffix and symbol, in each profile menu.
@@ -301,6 +288,33 @@ struct ProfileHeader: View {
         case .settings: ("settings", "gearshape")
         case .logout: ("logout", "rectangle.portrait.and.arrow.right")
         }
+    }
+}
+
+/// A profile menu's entries, one list in the store's order: its leading actions, the other profiles (a lock where a PIN
+/// guards one), its trailing actions. Identifiers `<probe>.<i>` and `<probe>.<manage|settings|logout>`.
+struct ProfileMenuEntries: View {
+    let state: UserMenuUiState
+    let store: UserMenuStore
+    let probe: String
+
+    var body: some View {
+        ForEach(state.leadingActions, id: \.self) { action($0) }
+        ForEach(Array(state.profiles.enumerated()), id: \.offset) { index, profile in
+            Button { store.switchTo(id: profile.id) } label: {
+                Label(profile.name, systemImage: profile.locked ? "lock.fill" : "person.crop.circle")
+            }
+            .accessibilityIdentifier("\(probe).\(index)")
+        }
+        ForEach(state.trailingActions, id: \.self) { action($0) }
+    }
+
+    private func action(_ action: UserMenuAction) -> some View {
+        let (id, symbol) = ProfileHeader.entry(action)
+        return Button(role: action == .logout ? .destructive : nil) { store.act(action: action) } label: {
+            Label(action.label, systemImage: symbol)
+        }
+        .accessibilityIdentifier("\(probe).\(id)")
     }
 }
 
@@ -408,8 +422,8 @@ struct ShellNoticeLine: View {
 }
 
 extension View {
-    /// What the profile menu shows over the app: "Switching profile…" while a switch runs, Log out's question, a failed
-    /// switch's message (a toast in the band `relay` names). Identifier `nav.switching`.
+    /// What the profile menu shows over the app: Log out's question, a failed switch's message (a toast in the band
+    /// `relay` names).
     func userMenuNotices(_ app: AppModel, relay: ToastRelay) -> some View {
         modifier(UserMenuNotices(app: app, relay: relay))
     }
@@ -423,15 +437,6 @@ private struct UserMenuNotices: ViewModifier {
         let state = app.userMenu.state
         let store = app.session.userMenu
         content
-            .overlay {
-                if state.switching {
-                    ZStack {
-                        Palette.background.opacity(0.85).ignoresSafeArea()
-                        ProgressView(T.shared.profiles.switchingProfile)
-                    }
-                    .accessibilityIdentifier("nav.switching")
-                }
-            }
             .confirmation(state.confirm?.dialog, onConfirm: { store.confirm() }, onCancel: { store.dismissConfirm() })
             .toast(state.message, id: "nav.profile.message", in: relay) { store.messageShown() }
     }

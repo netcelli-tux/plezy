@@ -278,7 +278,7 @@ struct PlayerOverlay: View {
             }
             .animation(.easeInOut(duration: 0.16), value: state.level?.kind)
             PlayerWatchStatus(state: state)
-            if (state.stillWatching != nil || state.prompt != nil || state.watch?.playBlocked != nil) && cornerPlaced {
+            if (state.stillWatching != nil || state.choice != nil || state.prompt != nil || state.watch?.playBlocked != nil) && cornerPlaced {
                 #if os(iOS)
                 // Beside the title lines where it fits there, else above them.
                 ViewThatFits(in: .horizontal) {
@@ -432,6 +432,9 @@ struct PlayerOverlay: View {
             if let stillWatching = state.stillWatching {
                 PlayerStillWatchingCard(stillWatching: stillWatching, store: playback.store, focus: focus)
             }
+            if let choice = state.choice {
+                PlayerChoiceCard(choice: choice, store: playback.store, focus: focus)
+            }
             // Apple TV: not over an open panel or card (Watch Together, the options, the tracks); back as it closes.
             if let prompt = state.prompt, !tvPanelOpen {
                 PlayerPromptButton(prompt: prompt, store: playback.store, focus: focus)
@@ -445,7 +448,7 @@ struct PlayerOverlay: View {
         .glassGroup(spacing: PlayerMetrics.overlayGap)
         .playbackInfoObstacle()
         // A card's width at most: the card fills it, the prompt button hugs its label within it.
-        .frame(maxWidth: min(PlayerMetrics.cardWidth, cornerMaxWidth(bottom: bottom) ?? .infinity), alignment: .trailing)
+        .frame(maxWidth: min(state.choice != nil ? PlayerMetrics.choiceWidth : PlayerMetrics.cardWidth, cornerMaxWidth(bottom: bottom) ?? .infinity), alignment: .trailing)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .padding(.trailing, cornerTrailing)
         .padding(.bottom, bottom)
@@ -510,6 +513,8 @@ struct PlayerOverlay: View {
     /// takes the transport's place at its whole width. Judged on the transport's last frame, which stays while it is
     /// hidden.
     private var cardHidesTransport: Bool {
+        // The session's question: nothing plays until its answer.
+        if state.choice != nil { return true }
         guard state.stillWatching != nil || state.watch?.playBlocked != nil, let lastTransport, bounds.width > 0 else { return false }
         let cornerTop = bounds.maxY - cornerBottom - cornerHeight
         guard cornerTop < lastTransport.maxY + PlayerMetrics.overlayGap else { return false }
@@ -518,17 +523,11 @@ struct PlayerOverlay: View {
     #endif
 }
 
-extension PlayerUiState {
-    /// The video has shown its first frame.
-    var hasFirstFrame: Bool { status != .resolving && status != .opening }
-}
-
-/// The title and the episode line: under it, beside it on the Mac's title bar, above it on tvOS (AVKit's place, the
-/// title on up to two lines there, 871 pt across as AVKit's).
 /// VoiceOver's and Switch Control's adjustment of the timeline: ten seconds each way, whatever the seek step.
 let timelineAdjustSeconds: Double = 10
 
-/// The title and the episode line, and while this device plays a cast "Casting from <device>" after them
+/// The title and the episode line: under it, beside it on the Mac's title bar, above it on tvOS (AVKit's place, the
+/// title on up to two lines there, 871 pt across as AVKit's); and while this device plays a cast "Casting from <device>" after them
 /// (`player.castingFrom`), semibold with its symbol so it reads at a glance beside the smaller episode line. Their text
 /// is the title's colour with a light shadow, over the scrim's edge that reaches in under them (`PlayerScrim`): over a
 /// white frame it reads at 4.5:1 or more.
@@ -727,7 +726,7 @@ struct LiveLabel: View {
         .buttonStyle(PlayerPressStyle())
         #endif
         .modifier(OptionalPlayerFocus(focus: focus, target: .goToLive))
-        .accessibilityLabel(T.shared.player.live.goToLive)
+        .accessibilityLabel(T.shared.liveTv.goToLive)
         .accessibilityValue(now.positionLabel)
         .accessibilityIdentifier("player.live")
     }
@@ -747,7 +746,7 @@ struct LiveLabel: View {
 
 #if os(iOS) || os(macOS)
 /// Back, play/pause and forward by the seek step (named for it, "Seek backward 10 seconds"), disabled while a
-/// watch-together room keeps playback from this device; for an episode of a series or an item of a queue between the
+/// watch-together room keeps playback from this device; with an item to play either way between the
 /// previous and the next buttons, each enabled as `PlayerUiState.episodes` has it; on the Mac, with chapters, the
 /// previous and the next chapter's buttons inside them, their tooltips the chapter each goes to
 /// (`PlayerUiState.previousChapterTitle`): iOS's centre transport and the Mac's in its control bar, at each one's sizes
@@ -800,6 +799,7 @@ struct PlayerTransport: View {
                 PlayerIconButton(
                     systemImage: state.paused ? "play.fill" : "pause.fill",
                     label: state.playPauseLabel,
+                    value: loading ? T.shared.common.loading : nil,
                     id: "player.playPause",
                     size: PlayerMetrics.transportPlay,
                     iconSize: PlayerMetrics.transportPlayIcon,
@@ -871,7 +871,7 @@ struct PictureInPictureButton: View {
     var body: some View {
         PlayerIconButton(
             systemImage: pictureInPicture.active ? "pip.exit" : "pip.enter",
-            label: T.shared.nav.player.pictureInPicture,
+            label: T.shared.videoControls.pipButton,
             id: "player.pip"
         ) {
             pictureInPicture.toggle()
@@ -990,7 +990,8 @@ enum SkipSymbol {
 /// would seek there). (Apple TV's is `TVTimeline`.)
 ///
 /// On the Mac it takes the keyboard's focus (Tab; a ring around it then): Left and Right seek through the store's keys
-/// as on the video, Up hides the controls (or goes to the prompt button while it shows), Down goes to play/pause.
+/// as on the video, Up hides the controls (or goes to the prompt button while it shows), Down goes to play/pause. A
+/// click or a drag leaves focus where it is.
 private struct ScrubBar: View {
     let state: PlayerUiState
     /// The timeline as its row read it (`PlayerModel.timeline`).
@@ -1108,8 +1109,9 @@ private struct ScrubBar: View {
     }
 
     /// The bar, and where its bubble goes; `raised` (the Mac's pointer over it) thickens the bar, scrubbing more so.
-    /// While the video plays the played part moves on at each frame between the store's reports
-    /// (`TimelineState.progressNow`).
+    /// While the video plays the played part moves on between the store's reports (`TimelineState.progressNow`), a
+    /// point at a time: over a film a point is seconds apart, and a frame at each refresh in between would draw the same
+    /// bar again.
     private func track(raised: Bool) -> some View {
         let scrub = timeline.scrub
         #if os(macOS)
@@ -1119,7 +1121,8 @@ private struct ScrubBar: View {
         #endif
         return GeometryReader { proxy in
             let width = proxy.size.width
-            TimelineView(.animation(paused: timeline.motion == nil)) { _ in
+            let point = timeline.motion.map { timeline.durationSeconds / max(Double(width), 1) / $0.speed }
+            TimelineView(.animation(minimumInterval: point, paused: timeline.motion == nil)) { _ in
                 let progress = Double(scrub?.progress ?? timeline.progressNow())
                 ZStack(alignment: .leading) {
                     Rectangle().fill(Palette.onVideo.opacity(0.25))
@@ -1152,8 +1155,8 @@ private struct ScrubBar: View {
 }
 
 #if os(macOS)
-/// The Mac timeline's keyboard focus (`ScrubBar`): focusable as `PlayerFocus.scrub` (Tab reaches it where the system's
-/// keyboard navigation is on), its own ring showing it. Up hides the controls, or goes to the prompt button while it
+/// The Mac timeline's keyboard focus (`ScrubBar`): focusable as `PlayerFocus.scrub` (Tab reaches it, with the system's
+/// keyboard navigation on or off), a ring showing it. Up hides the controls, or goes to the prompt button while it
 /// shows; Down goes to play/pause; every other key goes to the store as on the video (Left and Right seek).
 private struct MacTimelineKeys: ViewModifier {
     let state: PlayerUiState
@@ -1162,13 +1165,18 @@ private struct MacTimelineKeys: ViewModifier {
 
     func body(content: Content) -> some View {
         if let focus {
-            content
-                .focusable()
-                .focused(focus, equals: .scrub)
-                .focusRing(radius: 8)
-                .onKeyPress(phases: .all) { press in
-                    handle(press, focus: focus) ? .handled : .ignored
-                }
+            // Behind the bar, where no click reaches it: a click would give it focus and the ring. A view focusable for
+            // `.activate` alone takes no click either, but no Tab while the system's keyboard navigation is off.
+            content.background {
+                Color.clear
+                    .focusable()
+                    .focused(focus, equals: .scrub)
+                    .focusRing(radius: 8)
+                    .onKeyPress(phases: .all) { press in
+                        handle(press, focus: focus) ? .handled : .ignored
+                    }
+                    .allowsHitTesting(false)
+            }
         } else {
             content
         }
@@ -1291,22 +1299,28 @@ private struct LoadingOverlay: View {
             ProgressView()
                 .largeSpinner()
                 .tint(Palette.onVideo)
+                .loadingShadow()
             if let text { LoadingText(text: text) }
         }
     }
 }
 
-/// The store's loading text on its glass: under the spinner, or on iOS with the controls up among the messages at the
-/// top (`PlayerOverlay`).
+private extension View {
+    /// The shadow of what shows over the picture with no glass or scrim under it: white still reads on a white one.
+    func loadingShadow() -> some View {
+        shadow(color: .black.opacity(0.7), radius: 2).shadow(color: .black.opacity(0.5), radius: 8)
+    }
+}
+
+/// The store's loading text, plain over the picture: under the spinner, or on iOS with the controls up among the
+/// messages at the top (`PlayerOverlay`).
 private struct LoadingText: View {
     let text: String
 
     var body: some View {
         Text(text)
             .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .playerGlass(in: Capsule())
+            .loadingShadow()
             .accessibilityIdentifier("player.loading")
     }
 }

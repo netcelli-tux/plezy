@@ -44,7 +44,7 @@ class LiveRewindTest {
         assertTrue(edge.atLiveEdge, "6 s behind, where a stream opens, is the edge")
         assertEquals(1f, edge.progress, "the bar runs to the edge")
         assertEquals("", edge.behind)
-        assertEquals(aired(clock.nowMillis - 6_000), edge.position, "the clock time the edge went out: 6 s ago")
+        assertEquals(aired(clock.now - 6_000), edge.position, "the clock time the edge went out: 6 s ago")
         assertEquals("", edge.remaining)
         assertEquals(T.player.live.atEdge, edge.positionLabel)
         assertEquals(T.player.live.badge, edge.liveLabel, "LIVE alone at the edge: no time played")
@@ -69,16 +69,17 @@ class LiveRewindTest {
         // The session reopened 1206 s behind: the engine's new file starts at 0 there.
         sessionInfo { it.copy(liveWindow = it.liveWindow!!.copy(joinedBehindSeconds = 1206.0, joinedPositionSeconds = 0.0, joinedAt = timeSource.markNow())) }
         position(0.0)
-        assertEquals(aired(clock.nowMillis - 1_206_000), timeline.position, "20 min and 6 s before now")
+        assertEquals(aired(clock.now - 1_206_000), timeline.position, "20 min and 6 s before now")
 
-        clock.nowMillis += 120_000
+        clock.now += 120_000
         advance(120.seconds)
+        dispatch(PlayerCommand.ShowControls)
         position(120.0)
-        assertEquals(aired(clock.nowMillis - 1_206_000), timeline.position, "it moves on with the clock as it plays")
+        assertEquals(aired(clock.now - 1_206_000), timeline.position, "it moves on with the clock as it plays")
         assertEquals(aired(1_767_297_600_000L - 1_086_000), timeline.position)
 
         store.setUse24HourClock(false)
-        assertEquals(aired(clock.nowMillis - 1_206_000, use24HourClock = false), timeline.position, "a 12-hour clock as soon as the platform has one")
+        assertEquals(aired(clock.now - 1_206_000, use24HourClock = false), timeline.position, "a 12-hour clock as soon as the platform has one")
     }
 
     @Test
@@ -86,6 +87,7 @@ class LiveRewindTest {
         joined()
         advance(20.seconds)
         position(20.0)
+        dispatch(PlayerCommand.ShowControls)
         assertTrue(timeline.atLiveEdge, "playing keeps up with the edge")
 
         dispatch(PlayerCommand.SeekBy(-40.0))
@@ -94,10 +96,29 @@ class LiveRewindTest {
         position(0.0)
         advance(10.seconds)
         position(10.0)
+        dispatch(PlayerCommand.ShowControls)
         assertEquals("−0:46", timeline.behind, "behind by as much while it plays")
 
         dispatch(PlayerCommand.GoToLive)
         assertEquals(listOf(46.0, 0.0), session.liveSeeks, "go to live asks for the edge")
+    }
+
+    @Test
+    fun goToLivePlaysFromAPauseAndASeekToTheEdgeKeepsIt() = liveTest {
+        joined()
+        dispatch(PlayerCommand.Pause)
+        advance(5.seconds)
+        dispatch(PlayerCommand.SeekBy(30.0))
+        dispatch(PlayerCommand.SeekToFraction(1.0))
+        assertEquals(true, engine.paused.last(), "a seek to the edge")
+
+        dispatch(PlayerCommand.GoToLive)
+        assertEquals(false, engine.paused.last(), "at the edge already, nothing opens again: it plays on")
+
+        host.playbackAllowed = false
+        dispatch(PlayerCommand.Pause)
+        dispatch(PlayerCommand.GoToLive)
+        assertEquals(true, engine.paused.last(), "a car that forbids video")
     }
 
     @Test
@@ -115,7 +136,7 @@ class LiveRewindTest {
         store.onTimelineFocusChanged(true)
         input(InputEvent.KeyDown(InputKey.LEFT))
         assertEquals("−0:16", timeline.behind, "the target counts from the edge")
-        assertEquals(aired(clock.nowMillis - 16_000), timeline.position, "the target's clock time")
+        assertEquals(aired(clock.now - 16_000), timeline.position, "the target's clock time")
         assertTrue(input(InputEvent.KeyUp(InputKey.LEFT)), "the focused timeline takes Left")
         assertEquals(listOf(16.0), session.liveSeeks, "one seek as the key comes up")
 
@@ -129,7 +150,7 @@ class LiveRewindTest {
         joined()
         dispatch(PlayerCommand.ShowControls)
         dispatch(PlayerCommand.ScrubTo(0.5))
-        assertEquals(aired(clock.nowMillis - 45_000), timeline.scrub?.position, "the preview's clock time")
+        assertEquals(aired(clock.now - 45_000), timeline.scrub?.position, "the preview's clock time")
         dispatch(PlayerCommand.CommitScrub)
         assertEquals(listOf(45.0), session.liveSeeks)
 
@@ -161,6 +182,7 @@ class LiveRewindTest {
     @Test
     fun aPausedPositionTheWindowSlidPastPlaysFromTheWindowsStart() = liveTest {
         joined(position = 30.0)
+        dispatch(PlayerCommand.ShowControls)
         dispatch(PlayerCommand.Pause)
         advance(60.seconds)
         assertEquals("−1:06", timeline.behind, "paused, it falls behind as the edge moves on")

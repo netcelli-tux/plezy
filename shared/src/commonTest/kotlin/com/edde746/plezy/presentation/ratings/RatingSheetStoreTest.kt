@@ -27,11 +27,16 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 
 /** Names every item as [target] says (`null`: no tracker can), counting the asks. */
 private class SheetResolver(var target: suspend (MediaItem) -> RatingTarget?) : TrackerIdResolver {
     var asks = 0
     var cleared = 0
+    var mappingsLoaded = true
+
+    override val lastLackedAnimeMappings: Boolean get() = !mappingsLoaded
 
     override suspend fun resolveForRating(item: MediaItem): RatingTarget? {
         asks++
@@ -40,7 +45,11 @@ private class SheetResolver(var target: suspend (MediaItem) -> RatingTarget?) : 
 
     override suspend fun resolveForMovie(movie: MediaItem): ResolvedIds? = error("not a rating")
 
-    override suspend fun resolveForEpisode(episode: MediaItem, includeCurrentEpisode: Boolean): ResolvedIds? = error("not a rating")
+    override suspend fun resolveForEpisode(episode: MediaItem, includeCurrentEpisode: Boolean, readProgress: Boolean): ResolvedIds? = error("not a rating")
+
+    override suspend fun animeProgress(episodes: List<MediaItem>, watched: Boolean): Int? = error("not a rating")
+
+    override suspend fun episodeIds(episodes: List<MediaItem>): Map<String, ExternalIds> = error("not a rating")
 
     override fun clearCache() {
         cleared++
@@ -51,9 +60,14 @@ private class SheetResolver(var target: suspend (MediaItem) -> RatingTarget?) : 
 private class RatingServer(capabilities: ServerCapabilities) :
     MediaBackend by FakeMediaBackend("s1", serverName = "Living Room", capabilities = capabilities) {
     val writes = mutableListOf<String>()
+    override val authenticationSessionId: Any = Any()
     var failure: Exception? = null
 
+    /** Holds each rating until it completes. */
+    var gate: CompletableDeferred<Unit>? = null
+
     override suspend fun rate(item: MediaItem, rating: Double) {
+        gate?.await()
         failure?.let { throw it }
         writes += "rate $rating"
     }
@@ -99,6 +113,7 @@ class RatingSheetStoreTest {
 
     private val notAvailable = RatingRowStatus(T.rateSheet.notAvailable, isError = true)
     private val failed = RatingRowStatus(T.errors.failedToRate, isError = true)
+    private val notLoaded = RatingRowStatus(T.rateSheet.notLoaded, isError = true)
     private val saved = RatingRowStatus(T.rateSheet.saved, isError = false)
 
     @Test
@@ -136,8 +151,32 @@ class RatingSheetStoreTest {
         val (fixture, store) = sheet()
         runCurrent()
 
-        assertTrue(store.state.value.trackers.all { it.status == failed && !it.loading }, "no row may keep loading")
+        assertTrue(store.state.value.trackers.all { it.status == notLoaded && !it.loading }, "no row may keep loading")
         fixture.close()
+    }
+
+    @Test
+    fun animeRowsCouldNotLoadWhileTheAnimeMappingIsMissingAndTheNextOpeningLooksAgain() = runTest {
+        resolver.target = { target.copy(anime = null) }
+        resolver.mappingsLoaded = false
+        val (fixture, store) = sheet(seed = { tracker(TrackerService.TRAKT).scores["movie imdb=tt1"] = 8 })
+        runCurrent()
+
+        assertEquals(notLoaded, store.tracker(TrackerService.MYANIMELIST).status, "nothing could be looked up")
+        assertEquals(notLoaded, store.tracker(TrackerService.ANILIST).status)
+        assertEquals(8, store.tracker(TrackerService.TRAKT).value, "a tracker without anime ids still loads")
+        assertNull(store.tracker(TrackerService.TRAKT).status)
+        store.release()
+        fixture.close()
+
+        resolver.mappingsLoaded = true
+        val (again, reopened) = sheet()
+        runCurrent()
+
+        assertEquals(2, resolver.asks, "the next opening looks the ids up again")
+        assertEquals(notAvailable, reopened.tracker(TrackerService.MYANIMELIST).status, "the mapping has no entry")
+        assertEquals(notAvailable, reopened.tracker(TrackerService.ANILIST).status)
+        again.close()
     }
 
     @Test
@@ -155,7 +194,7 @@ class RatingSheetStoreTest {
         assertNull(store.tracker(TrackerService.TRAKT).status)
         assertEquals(notAvailable, store.tracker(TrackerService.MYANIMELIST).status, "no MyAnimeList id")
         assertEquals(0, store.tracker(TrackerService.ANILIST).value, "not rated")
-        assertEquals(failed, store.tracker(TrackerService.SIMKL).status)
+        assertEquals(notLoaded, store.tracker(TrackerService.SIMKL).status)
         assertTrue(store.state.value.trackers.none { it.loading })
         assertEquals(1, resolver.asks, "the ids resolve once for every tracker")
         fixture.close()
@@ -193,6 +232,48 @@ class RatingSheetStoreTest {
         assertEquals(listOf("rating movie imdb=tt1", "rate movie imdb=tt1 7", "unrate movie imdb=tt1"), fixture.calls(TrackerService.TRAKT))
         assertEquals(0, store.tracker(TrackerService.TRAKT).value)
         assertEquals(saved, store.tracker(TrackerService.TRAKT).status)
+        fixture.close()
+    }
+
+    @Test
+    fun aScoreThatCouldntBeReadIsReadAgainInsteadOfRemoved() = runTest {
+        val trakt = RatingRowKey.Tracker(TrackerService.TRAKT)
+        val (fixture, store) = sheet(
+            services = listOf(TrackerService.TRAKT),
+            seed = {
+                tracker(TrackerService.TRAKT).scores["movie imdb=tt1"] = 8
+                tracker(TrackerService.TRAKT).failNext("rating", IllegalStateException("down"), IllegalStateException("down"))
+            },
+        )
+        runCurrent()
+        assertEquals(notLoaded, store.tracker(TrackerService.TRAKT).status)
+
+        store.submit(trakt)
+        assertTrue(store.tracker(TrackerService.TRAKT).loading)
+        runCurrent()
+        assertEquals(notLoaded, store.tracker(TrackerService.TRAKT).status)
+        store.step(trakt, +1)
+        runCurrent()
+        advanceTimeBy(RatingSheetStore.AUTO_SAVE_DELAY * 2)
+
+        assertEquals(8, store.tracker(TrackerService.TRAKT).value)
+        assertNull(store.tracker(TrackerService.TRAKT).status)
+        assertEquals(List(3) { "rating movie imdb=tt1" }, fixture.calls(TrackerService.TRAKT))
+        fixture.close()
+    }
+
+    @Test
+    fun aPickedScoreIsSavedThoughTheOldOneCouldntBeRead() = runTest {
+        val (fixture, store) = sheet(
+            services = listOf(TrackerService.TRAKT),
+            seed = { tracker(TrackerService.TRAKT).failNext("rating", IllegalStateException("down")) },
+        )
+        runCurrent()
+
+        store.submit(RatingRowKey.Tracker(TrackerService.TRAKT), 7)
+        runCurrent()
+
+        assertEquals("rate movie imdb=tt1 7", fixture.calls(TrackerService.TRAKT).last())
         fixture.close()
     }
 
@@ -293,6 +374,21 @@ class RatingSheetStoreTest {
     }
 
     @Test
+    fun aClosedSheetTellsWhenItsSavesAreDone() = runTest {
+        val (fixture, store) = sheet(services = emptyList())
+        server.gate = CompletableDeferred()
+        store.change(RatingRowKey.Server, 4)
+        store.release()
+        val done = launch { store.awaitSaves() }
+        runCurrent()
+        assertTrue(done.isActive)
+        server.gate?.complete(Unit)
+        done.join()
+        assertEquals(listOf("rate 4.0"), server.writes)
+        fixture.close()
+    }
+
+    @Test
     fun aSaveThatFailsAfterTheSheetClosedSaysSoOverTheApp() = runTest {
         val (fixture, store) = sheet(services = listOf(TrackerService.TRAKT))
         runCurrent()
@@ -306,6 +402,39 @@ class RatingSheetStoreTest {
 
         assertEquals(listOf(T.errors.failedToRate, T.errors.failedToRate), notices)
         assertEquals(emptyList(), serverChanges, "the item's screens keep the rating they had")
+        fixture.close()
+    }
+
+    @Test
+    fun aRatingAlreadyBeingSentWhenTheSheetClosesStillLands() = runTest {
+        val (fixture, store) = sheet(services = emptyList())
+        server.gate = CompletableDeferred()
+
+        store.submit(RatingRowKey.Server, 8)
+        runCurrent()
+        store.release()
+        server.gate?.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf("rate 8.0"), server.writes)
+        assertEquals(listOf(8.0), serverChanges)
+        fixture.close()
+    }
+
+    @Test
+    fun aRatingBeingSentThatFailsAfterTheSheetClosedSaysSoOverTheApp() = runTest {
+        val (fixture, store) = sheet(services = emptyList())
+        server.gate = CompletableDeferred()
+        server.failure = IllegalStateException("500")
+
+        store.submit(RatingRowKey.Server, 8)
+        runCurrent()
+        store.release()
+        server.gate?.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(T.errors.failedToRate), notices)
+        assertEquals(emptyList(), serverChanges)
         fixture.close()
     }
 }

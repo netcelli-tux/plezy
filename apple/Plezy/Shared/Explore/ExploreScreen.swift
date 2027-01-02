@@ -35,7 +35,7 @@ struct ExploreScreen: View {
 
     var body: some View {
         if let model {
-            let state = model.state.state
+            let state = model.state.now
             let store = model.store
             let content = ExploreContent(state: state, tv: app.appearance.state.tv, buildHubs: state.search == nil)
             page(state: state, store: store, content: content)
@@ -54,9 +54,7 @@ struct ExploreScreen: View {
                     try? await Task.sleep(for: .milliseconds(300))
                     if !Task.isCancelled { focusOnShow(model) }
                 }
-                .onChange(of: focus) { _, key in
-                    if let key, let hub = content.hubs.first, key.hasPrefix("\(hub.id)|") { FirstShelfFocus.of(store).key = key }
-                }
+                .modifier(KeepsFirstShelfFocus(focus: $focus, shelf: content.hubs.first?.id, store: store))
                 #endif
                 .onAppear { store.ensureFresh() }
                 .task { await model.state.observe() }
@@ -189,6 +187,22 @@ private final class FirstShelfFocus {
         let memory = FirstShelfFocus()
         memories.setObject(memory, forKey: store)
         return memory
+    }
+}
+#endif
+
+#if !os(tvOS)
+/// Keeps the card of the first `shelf` that has focus (`FirstShelfFocus`). A modifier of its own, so a move of focus
+/// evaluates it and not the screen, which builds every shelf's cards.
+private struct KeepsFirstShelfFocus: ViewModifier {
+    @FocusState.Binding var focus: String?
+    let shelf: String?
+    let store: ExploreStore
+
+    func body(content: Content) -> some View {
+        content.onChange(of: focus) { _, key in
+            if let key, let shelf, key.hasPrefix("\(shelf)|") { FirstShelfFocus.of(store).key = key }
+        }
     }
 }
 #endif

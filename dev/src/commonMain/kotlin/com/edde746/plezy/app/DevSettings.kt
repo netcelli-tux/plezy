@@ -4,7 +4,6 @@ import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.data.settings.DeviceSetting
 import com.edde746.plezy.data.settings.DeviceSettingsRepository
 import com.edde746.plezy.data.settings.DolbyVisionConversion
-import com.edde746.plezy.data.settings.SettingRange
 import com.edde746.plezy.data.settings.SkipMode
 import com.edde746.plezy.settings.DeinterlaceMode
 import com.edde746.plezy.settings.SubAssOverride
@@ -16,6 +15,7 @@ import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.CustomPlayerType
 import com.edde746.plezy.settings.ExternalPlayerChoice
 import com.edde746.plezy.settings.GridSpacing
+import com.edde746.plezy.settings.PlayerSettingScope
 import com.edde746.plezy.settings.StartupSection
 import com.edde746.plezy.settings.ThemeMode
 import com.edde746.plezy.settings.ContinueWatchingAction
@@ -34,21 +34,23 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * A device setting a development session starts with (`--dev-setting`, [DevLaunch]), as given on the command line:
  * [parse] reads `<key>=<value>` by [DeviceSetting.key]. The switches
- * (`enable_hardware_decoding`, `enable_hdr`, `match_content_frame_rate`, `match_content_resolution`, `audio_passthrough`,
+ * (`enable_hardware_decoding`, `enable_hdr`, `match_content_frame_rate`, `match_content_resolution`,
+ * `match_refresh_rate`, `audio_passthrough`,
  * `audio_normalization`,
- * `enable_discord_rpc`, `crash_reporting`, `ambient_lighting`, `require_profile_selection_on_open`,
+ * `rotation_locked`, `enable_discord_rpc`, `crash_reporting`, `ambient_lighting`, `require_profile_selection_on_open`,
  * the playback info's `show_performance_overlay` and `auto_hide_performance_overlay`, `start_in_fullscreen`,
- * `force_skip_marker_fallback`) take
+ * `force_skip_marker_fallback`, `download_on_wifi_only`) take
  * `true` or `false`, the Buffer Size (`playback.cacheSizeMegabytes`) a size in MB within its range, or `auto`, the
- * player's fit (`default_box_fit_mode`), audio channels (`audio_channel_limit`), Dolby Vision conversion
- * (`dv_conversion_mode`) and the default quality (`default_quality_preset`) a value by name (`default_box_fit_mode=cover`,
+ * player's fit (`default_box_fit_mode`, every title's with `box_fit_scope=global`), audio channels
+ * (`audio_channel_limit`), Dolby Vision conversion (`dv_conversion_mode`) and the default quality
+ * (`default_quality_preset`) a value by name (`default_box_fit_mode=cover`,
  * `audio_channel_limit=stereo`, `dv_conversion_mode=hevc_strip`, `default_quality_preset=p720_4mbps`), the subtitle style
  * (`subtitle_*`, `sub_ass_override`) a value of the setting: a
  * whole number within its range, `true` or `false`, a colour as `#RRGGBB` or a choice by name
  * (`subtitle_text_color=#FFFF00`, `sub_ass_override=force`), the font a family as given, nothing for the default
  * (`subtitle_font=Comic Sans MS`), Deinterlacing (`deinterlace_mode=film`), the skip modes
  * (`skip_intro_mode`, `skip_credits_mode`) `off`, `button` or `auto`, the Small Skip Duration (`seek_time_small`)
- * seconds from 1 to 120, the
+ * seconds from 1 to 120, the Display Switch Delay (`display_switch_delay`) seconds from 0 to 10, the
  * watch-together relay (`watch_party_relay_url`) a relay's
  * `http(s)` URL, stored canonical, or `public` (or nothing) for
  * Open Watch Party's public relays, and the external player (`selected_external_player`) a known player's id
@@ -80,9 +82,9 @@ sealed interface DevSetting {
     }
 
     /**
-     * A subtitle style setting (`subtitle_*`), a player choice (`default_box_fit_mode`, `audio_channel_limit`), the
-     * watch-together relay (`watch_party_relay_url`) or the external player (`selected_external_player`), [stored] as
-     * [value] gives it.
+     * A subtitle style setting (`subtitle_*`), a player choice (`default_box_fit_mode`, `box_fit_scope`,
+     * `audio_channel_limit`), the watch-together relay (`watch_party_relay_url`) or the external player
+     * (`selected_external_player`), [stored] as [value] gives it.
      */
     data class Value<T>(val setting: DeviceSetting<T>, val stored: T, override val value: String) : DevSetting {
         override val key: String get() = setting.key
@@ -187,7 +189,7 @@ sealed interface DevSetting {
                 if (value == AUTOMATIC_CACHE) return CacheSize(null)
                 val range = AppSettings.CACHE_SIZE_RANGE
                 val megabytes = value.toIntOrNull()?.takeIf { it in range }
-                    ?: throw IllegalArgumentException("$key takes $AUTOMATIC_CACHE or a size in MB from ${range.min} to ${range.max}, got '$spec'")
+                    ?: throw IllegalArgumentException("$key takes $AUTOMATIC_CACHE or a size in MB from ${range.first} to ${range.last}, got '$spec'")
                 return CacheSize(megabytes)
             }
             valueSetting(key, value, spec)?.let { return it }
@@ -227,10 +229,12 @@ private val DEV_SWITCHES: List<DeviceSetting<Boolean>> = listOf(
     AppSettings.enableHdr,
     AppSettings.matchContentFrameRate,
     AppSettings.matchContentResolution,
+    AppSettings.matchRefreshRate,
     AppSettings.audioNormalization,
     AppSettings.gestureBrightnessSwipe,
     AppSettings.gestureVolumeSwipe,
     AppSettings.gesturePinchToZoom,
+    AppSettings.rotationLocked,
     AppSettings.enableDiscordRpc,
     AppSettings.crashReporting,
     AppSettings.showPlaybackInfo,
@@ -240,17 +244,19 @@ private val DEV_SWITCHES: List<DeviceSetting<Boolean>> = listOf(
     AppSettings.startInFullscreen,
     AppSettings.requireProfileSelectionOnOpen,
     AppSettings.forceSkipMarkerFallback,
+    AppSettings.downloadOnWifiOnly,
 )
 
 private val DEV_VALUE_KEYS: List<String> = listOf(
-    AppSettings.defaultBoxFitMode, AppSettings.audioChannelLimit, AppSettings.audioPassthrough,
+    AppSettings.defaultBoxFitMode, AppSettings.boxFitScope, AppSettings.audioChannelLimit, AppSettings.audioPassthrough,
     AppSettings.subtitleFontSize, AppSettings.subtitleTextColor, AppSettings.subtitleBorderSize, AppSettings.subtitleBorderColor,
-    AppSettings.subtitleBackgroundColor, AppSettings.subtitleBackgroundOpacity, AppSettings.subtitleBold, AppSettings.subtitleItalic,
+    AppSettings.subtitleBackgroundColor, AppSettings.subtitleBackgroundOpacity, AppSettings.hdrSubtitleBrightness, AppSettings.subtitleBold, AppSettings.subtitleItalic,
     AppSettings.subAssOverride, AppSettings.subtitlePosition, AppSettings.subtitleUseMargins, AppSettings.deinterlaceMode,
     AppSettings.watchPartyRelayUrl, AppSettings.selectedExternalPlayer, AppSettings.globalShaderPreset,
     AppSettings.dvConversionMode, AppSettings.appLocale,
     AppSettings.enableDebugLogging, AppSettings.maxVolume, AppSettings.subtitleRenderResolution, AppSettings.mpvConfigText,
     AppSettings.skipIntroMode, AppSettings.skipCreditsMode, AppSettings.seekTimeSmall,
+    AppSettings.displaySwitchDelay,
 ).map { it.key }
 
 /** `watch_party_relay_url`'s value for Open Watch Party's public relays (stored as no override). */
@@ -261,11 +267,12 @@ private const val PUBLIC_RELAYS = "public"
  * null when it is none.
  */
 private fun valueSetting(key: String, value: String, spec: String): DevSetting? {
-    fun number(setting: DeviceSetting<Int>, range: SettingRange) = DevSetting.Value(
-        setting,
-        value.toIntOrNull()?.takeIf { it in range } ?: throw IllegalArgumentException("$key takes a whole number from ${range.min} to ${range.max}, got '$spec'"),
-        value,
-    )
+    fun number(setting: DeviceSetting<Int>): DevSetting {
+        val bounds = checkNotNull(setting.bounds) { "$key has no bounds" }
+        val number = value.toIntOrNull()?.takeIf { it.toDouble() in bounds }
+            ?: throw IllegalArgumentException("$key takes a whole number from ${bounds.start.toInt()} to ${bounds.endInclusive.toInt()}, got '$spec'")
+        return DevSetting.Value(setting, number, value)
+    }
     fun <E : Enum<E>> named(setting: DeviceSetting<E>, entries: List<E>) = DevSetting.Value(
         setting,
         entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
@@ -284,24 +291,27 @@ private fun valueSetting(key: String, value: String, spec: String): DevSetting? 
     )
     return when (key) {
         AppSettings.defaultBoxFitMode.key -> named(AppSettings.defaultBoxFitMode, VideoFit.entries)
+        AppSettings.boxFitScope.key -> named(AppSettings.boxFitScope, PlayerSettingScope.entries)
         AppSettings.audioChannelLimit.key -> named(AppSettings.audioChannelLimit, AudioChannels.entries)
         AppSettings.dvConversionMode.key -> named(AppSettings.dvConversionMode, DolbyVisionConversion.entries)
         AppSettings.defaultQualityPreset.key -> named(AppSettings.defaultQualityPreset, TranscodeQualityPreset.entries)
-        AppSettings.subtitleFontSize.key -> number(AppSettings.subtitleFontSize, SettingRange(10, 80))
-        AppSettings.subtitleBorderSize.key -> number(AppSettings.subtitleBorderSize, SettingRange(0, 5))
-        AppSettings.subtitlePosition.key -> number(AppSettings.subtitlePosition, SettingRange(0, 150))
+        AppSettings.subtitleFontSize.key -> number(AppSettings.subtitleFontSize)
+        AppSettings.subtitleBorderSize.key -> number(AppSettings.subtitleBorderSize)
+        AppSettings.subtitlePosition.key -> number(AppSettings.subtitlePosition)
         AppSettings.subtitleTextColor.key -> color(AppSettings.subtitleTextColor)
         AppSettings.subtitleBorderColor.key -> color(AppSettings.subtitleBorderColor)
         AppSettings.subtitleBackgroundColor.key -> color(AppSettings.subtitleBackgroundColor)
-        AppSettings.subtitleBackgroundOpacity.key -> number(AppSettings.subtitleBackgroundOpacity, AppSettings.SUBTITLE_BACKGROUND_RANGE)
+        AppSettings.subtitleBackgroundOpacity.key -> number(AppSettings.subtitleBackgroundOpacity)
+        AppSettings.hdrSubtitleBrightness.key -> number(AppSettings.hdrSubtitleBrightness)
         AppSettings.subtitleBold.key -> switch(AppSettings.subtitleBold)
         AppSettings.subtitleItalic.key -> switch(AppSettings.subtitleItalic)
         AppSettings.subtitleUseMargins.key -> switch(AppSettings.subtitleUseMargins)
         AppSettings.subAssOverride.key -> named(AppSettings.subAssOverride, SubAssOverride.entries)
         AppSettings.deinterlaceMode.key -> named(AppSettings.deinterlaceMode, DeinterlaceMode.entries)
         AppSettings.enableDebugLogging.key -> switch(AppSettings.enableDebugLogging)
-        AppSettings.maxVolume.key -> number(AppSettings.maxVolume, SettingRange(100, 300))
-        AppSettings.seekTimeSmall.key -> number(AppSettings.seekTimeSmall, SettingRange(1, 120))
+        AppSettings.maxVolume.key -> number(AppSettings.maxVolume)
+        AppSettings.seekTimeSmall.key -> number(AppSettings.seekTimeSmall)
+        AppSettings.displaySwitchDelay.key -> number(AppSettings.displaySwitchDelay)
         AppSettings.subtitleRenderResolution.key -> named(AppSettings.subtitleRenderResolution, SubtitleRenderResolution.entries)
         // A family as given (none stored: the default), on this device or not.
         AppSettings.subtitleFont.key -> DevSetting.Value(AppSettings.subtitleFont, value.trim().takeIf(String::isNotEmpty), value)
@@ -399,8 +409,8 @@ private suspend fun AppGraph.storeDevSetting(setting: DevSetting) {
 private val APPEARANCE_KEYS: List<String> = listOf(
     AppSettings.themeMode, AppSettings.forceTvMode, AppSettings.showNavBarLabels, AppSettings.alwaysKeepSidebarOpen,
     AppSettings.showExploreTab, AppSettings.startupSection, AppSettings.gridSpacing, AppSettings.libraryDensity, AppSettings.viewMode,
-    AppSettings.episodePosterMode, AppSettings.tvFullCardLayout, AppSettings.focusGlow,
-    AppSettings.showHeroSection, AppSettings.showSeasonPostersOnTabs, AppSettings.showWatchedIndicators, AppSettings.hideSpoilers,
+    AppSettings.episodePosterMode, AppSettings.focusGlow,
+    AppSettings.showHeroSection, AppSettings.showHomeArtwork, AppSettings.showSeasonPostersOnTabs, AppSettings.showWatchedIndicators, AppSettings.hideSpoilers,
     AppSettings.continueWatchingAction, AppSettings.episodeAction, AppSettings.visualEffects,
 ).map { it.key }
 
@@ -431,9 +441,9 @@ private fun appearanceSetting(key: String, value: String, spec: String): DevSett
         )
         AppSettings.viewMode.key -> DevSetting.Value(AppSettings.viewMode, named(ViewMode.entries), value)
         AppSettings.episodePosterMode.key -> DevSetting.Value(AppSettings.episodePosterMode, named(EpisodePosterMode.entries), value)
-        AppSettings.tvFullCardLayout.key -> flag(AppSettings.tvFullCardLayout)
         AppSettings.focusGlow.key -> flag(AppSettings.focusGlow)
         AppSettings.showHeroSection.key -> flag(AppSettings.showHeroSection)
+        AppSettings.showHomeArtwork.key -> flag(AppSettings.showHomeArtwork)
         AppSettings.showSeasonPostersOnTabs.key -> flag(AppSettings.showSeasonPostersOnTabs)
         AppSettings.showWatchedIndicators.key -> flag(AppSettings.showWatchedIndicators)
         AppSettings.hideSpoilers.key -> flag(AppSettings.hideSpoilers)

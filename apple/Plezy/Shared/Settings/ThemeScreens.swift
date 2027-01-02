@@ -40,6 +40,8 @@ private struct ThemePickerContent: View {
     @State private var supporterOpen = false
     #if !os(tvOS)
     @State private var editor: CustomThemeEditorItem?
+    /// The store asked for the editor.
+    @State private var editorAsked = false
     @Environment(\.colorScheme) private var colorScheme
     #endif
 
@@ -55,7 +57,7 @@ private struct ThemePickerContent: View {
                                 .focused($focused, equals: row.mode.key)
                         }
                     } header: {
-                        if let header = group.header { Text(header) }
+                        if let header = group.header { SettingsSectionHeader(header) }
                     }
                 }
             }
@@ -69,11 +71,7 @@ private struct ThemePickerContent: View {
                     #if os(tvOS)
                     app.navigator.navigate(route: RouteSettingsPage(page: .customTheme, arg: nil))
                     #else
-                    editor = CustomThemeEditorItem(model: .owned(
-                        create: { app.session.settings.customThemeEditor(systemDark: colorScheme == .dark) },
-                        flow: { $0.state },
-                        release: { $0.release() }
-                    ))
+                    editorAsked = true
                     #endif
                 case .openSupporter:
                     supporterOpen = true
@@ -87,6 +85,16 @@ private struct ThemePickerContent: View {
             }
         }
         #if !os(tvOS)
+        // Made here rather than as the store asks: the task that hears it keeps the colour scheme the picker opened in.
+        .onChange(of: editorAsked) { _, asked in
+            guard asked else { return }
+            editorAsked = false
+            editor = CustomThemeEditorItem(model: .owned(
+                create: { app.session.settings.customThemeEditor(systemDark: colorScheme == .dark) },
+                flow: { $0.state },
+                release: { $0.release() }
+            ))
+        }
         .appSheet(item: editor, size: .fullHeightForm, onDismiss: closeEditor) { item in
             NavigationStack {
                 CustomThemeEditorForm(model: item.model, onClose: closeEditor)
@@ -138,11 +146,13 @@ private struct ThemeRow: View {
     let row: ThemeRowUi
     let onPick: () -> Void
 
+    @Environment(\.settingsBesidePane) private var besidePane
+
     var body: some View {
         Button(action: onPick) {
             HStack(spacing: 16) {
                 ThemeSwatch(palette: row.palette, split: row.splitPalette)
-                SettingsRowText(title: row.label, subtitle: row.note)
+                SettingsRowText(title: row.label, subtitle: besidePane ? nil : row.note)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if let value = row.value {
                     Text(value).mutedForeground()
@@ -155,7 +165,8 @@ private struct ThemeRow: View {
                 if row.selected {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(Palette.primary)
+                        // Not the primary colour: white in a dark theme, it is lost on Apple TV's white focus platter.
+                        .foregroundStyle(.tint)
                         .accessibilityHidden(true)
                 }
                 if row.mode == .custom, !row.locked {
@@ -168,6 +179,7 @@ private struct ThemeRow: View {
             .contentShape(Rectangle())
         }
         .formRowButtonStyle()
+        .settingsDescription(row.note)
         .accessibilityAddTraits(row.selected ? .isSelected : [])
         .accessibilityIdentifier("settings.theme.\(row.mode.key)")
     }
@@ -251,7 +263,7 @@ struct CustomThemeEditorItem: Equatable {
 }
 #endif
 
-/// The custom theme editor as a form: a live preview of the draft, "Start from" another theme, then the six colour
+/// The custom theme editor as a form: a live preview of the draft (on Apple TV in the side pane), "Start from" another theme, then the six colour
 /// slots, each with its code to type and, on iOS and macOS, the system's colour picker; on Apple TV, which has none, a
 /// slot opens a panel of the other themes' colours and the hue, saturation, brightness and opacity that Left and Right
 /// move. Contrast warnings under the slots (they never block Save), Reset in the form; Save and Cancel in the sheet's
@@ -263,7 +275,7 @@ struct CustomThemeEditorForm: View {
     let onClose: () -> Void
 
     @State private var discarding = false
-    @State private var toast: String?
+    @State private var toast: SettingsEventMessage?
     #if os(tvOS)
     @State private var slotOpen = false
     #else
@@ -279,11 +291,13 @@ struct CustomThemeEditorForm: View {
         let save = SheetAction(title: T.shared.common.save, id: "settings.custom.save", enabled: !state.saving) { store.save() }
         let cancel = SheetAction(title: T.shared.common.cancel, id: "settings.custom.cancel", enabled: !state.saving) { leave(state) }
         Form {
+            #if !os(tvOS)
             Section {
                 ThemePreview(palette: state.draft)
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
+            #endif
             Section {
                 SettingsChoicePicker(
                     row: SettingChoiceRow(
@@ -300,7 +314,7 @@ struct CustomThemeEditorForm: View {
                     slotRow(index, slot, state: state, store: store)
                 }
             } header: {
-                Text(editor.colors)
+                SettingsSectionHeader(editor.colors)
             } footer: {
                 #if !os(tvOS)
                 Text(editor.hexHint)
@@ -324,6 +338,8 @@ struct CustomThemeEditorForm: View {
             SheetActionsSection(actions: [save, cancel])
         }
         .settingsForm()
+        // The preview stays in view as the slots scroll and while a slot's panel covers them.
+        .settingsSidePane { ThemePreview(palette: state.draft) }
         .pageTitle(editor.title)
         .sheetToolbar(cancel: cancel, confirm: save)
         .interactiveDismissDisabled(state.dirty)
@@ -349,17 +365,18 @@ struct CustomThemeEditorForm: View {
                 : nil,
             onConfirm: {
                 discarding = false
+                store.reset()
                 onClose()
             },
             onCancel: { discarding = false }
         )
-        .toast(toast, id: "settings.toast") { toast = nil }
+        .toast(toast?.text, id: "settings.toast", isError: toast?.error == true) { toast = nil }
         .onChange(of: state.saved) { _, saved in
             if saved { onClose() }
         }
         .task { await model.state.observe() }
         .task {
-            for await message in store.messages { toast = message.text }
+            for await message in store.messages { toast = message }
         }
     }
 
@@ -372,7 +389,7 @@ struct CustomThemeEditorForm: View {
     ) -> some View {
         #if os(tvOS)
         SettingsLinkRow(
-            title: slot.label, subtitle: slot.hex, systemImage: nil, id: "settings.custom.slot.\(index)",
+            title: slot.label, value: slot.hex, valueBeside: true, id: "settings.custom.slot.\(index)",
             action: {
                 store.selectSlot(index: Int32(index))
                 slotOpen = true
@@ -467,10 +484,7 @@ private struct CustomThemeSlotPanel: View {
                 HsvValues(
                     hsv: Binding(
                         get: {
-                            SettingsHsv(
-                                hue: Double(state.hue), saturation: Double(state.saturation),
-                                brightness: Double(state.brightness), opacity: Double(state.opacity)
-                            )
+                            SettingsHsv(Hsv(hue: state.hue, saturation: state.saturation, value: state.brightness, alpha: state.opacity))
                         },
                         set: {
                             store.setHsv(

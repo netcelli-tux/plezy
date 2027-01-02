@@ -107,7 +107,7 @@ extension View {
     /// on iOS and tvOS; on the Mac, whose form draws a button as a push button, a plain one.
     func formRowButtonStyle() -> some View {
         #if os(macOS)
-        buttonStyle(.plain)
+        arrowFocusButton().buttonStyle(.plain)
         #else
         self
         #endif
@@ -215,10 +215,11 @@ private struct GlassButtonStyle: ViewModifier {
             content.buttonStyle(.bordered)
         }
         #elseif os(macOS)
+        let button = content.arrowFocusButton()
         if #available(macOS 26, *) {
-            content.buttonStyle(.glass).tint(Color?.none).hoverHighlight(Capsule())
+            button.buttonStyle(.glass).tint(Color?.none).hoverHighlight(Capsule())
         } else {
-            content.buttonStyle(.bordered)
+            button.buttonStyle(.bordered)
         }
         #else
         if #available(tvOS 26, *), colorScheme != .light {
@@ -294,10 +295,10 @@ private struct RoundGlassControl: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(macOS)
-        if shape == .capsule {
-            content.glassCapsule()
+        if menu {
+            glass(content).arrowFocusable()
         } else {
-            content.glassCircle()
+            glass(content.arrowFocusButton())
         }
         #elseif os(iOS)
         if shape == .capsule {
@@ -320,6 +321,15 @@ private struct RoundGlassControl: ViewModifier {
 
     #if os(tvOS)
     @Environment(\.collapsedLabelLine) private var labelLine
+    #elseif os(macOS)
+    @ViewBuilder
+    private func glass(_ control: some View) -> some View {
+        if shape == .capsule {
+            control.glassCapsule().arrowFocusShape(Capsule())
+        } else {
+            control.glassCircle().arrowFocusShape(Circle())
+        }
+    }
     #endif
 }
 
@@ -452,7 +462,7 @@ private struct CollapsedLabelButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .foregroundStyle(focused ? Color.black : Color.white)
+                .foregroundStyle(focused ? Color.black : Palette.onBackground)
                 .scaleEffect(configuration.isPressed ? 1 : focused ? 1.1 : 1, anchor: UnitPoint(x: 0.5, y: CollapsedTabLabel.height / 2 / (CollapsedTabLabel.height + reach)))
                 .shadow(color: .black.opacity(focused ? 0.4 : 0), radius: 12, y: 8)
                 .animation(.easeOut(duration: 0.15), value: focused)
@@ -552,10 +562,11 @@ private struct ProminenceStyle: ViewModifier {
             content.buttonStyle(.borderedProminent)
         }
         #else
+        let button = content.arrowFocusButton()
         if #available(macOS 26, *) {
-            content.buttonStyle(.glassProminent).hoverHighlight(Capsule())
+            button.buttonStyle(.glassProminent).hoverHighlight(Capsule())
         } else {
-            content.buttonStyle(.borderedProminent)
+            button.buttonStyle(.borderedProminent)
         }
         #endif
     }
@@ -816,7 +827,8 @@ extension ActionButton where Icon == Image {
 /// (bordered) circle, as round menus are (`roundGlassControl`), so a row of round buttons and menus (Detail's actions)
 /// shares one look. In an action row (`ActionRow`) the circle is as tall as the row's pills, its symbol in the row's
 /// square (`roundGlassLabel`) so the row's circles are one size whatever each symbol's shape. `busy`: its work is
-/// under way, a spinner in the symbol's place (the button keeps its size and stays pressable).
+/// under way, a spinner in the symbol's place (the button keeps its size and stays pressable), which says nothing of its
+/// own: on the Mac its element would take the button's place, without the button's value.
 struct IconButton: View {
     let systemImage: String
     let label: String
@@ -830,7 +842,7 @@ struct IconButton: View {
             Image(systemName: systemImage)
                 .font(.body.weight(.semibold))
                 .opacity(busy ? 0 : 1)
-                .overlay { if busy { ProgressView().controlSize(.small) } }
+                .overlay { if busy { ProgressView().controlSize(.small).accessibilityHidden(true) } }
                 .roundGlassLabel()
         }
         .roundGlassControl()

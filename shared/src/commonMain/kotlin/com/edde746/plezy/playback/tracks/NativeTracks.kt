@@ -37,8 +37,7 @@ data class NativeAudioTrack(
 
 /**
  * A subtitle track as the player lists it; ids as [NativeAudioTrack]'s. [isExternal]: loaded from a file of its own
- * ([uri]). [isContainer]: one of several tracks the player extracted from a sidecar container, which keep the source
- * container's order but have no stable id.
+ * ([uri]).
  */
 data class NativeSubtitleTrack(
     val id: String,
@@ -48,7 +47,6 @@ data class NativeSubtitleTrack(
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
     val isExternal: Boolean = false,
-    val isContainer: Boolean = false,
     val uri: String? = null,
 ) {
     /** Not a sentinel: a track the file or a sidecar has. */
@@ -69,7 +67,6 @@ data class NativeSubtitleTrack(
             codec: String? = null,
             isDefault: Boolean = false,
             isForced: Boolean = false,
-            isContainer: Boolean = false,
         ) = NativeSubtitleTrack(
             id = "external:$uri",
             title = title,
@@ -78,7 +75,6 @@ data class NativeSubtitleTrack(
             isDefault = isDefault,
             isForced = isForced,
             isExternal = true,
-            isContainer = isContainer,
             uri = uri,
         )
     }

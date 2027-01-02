@@ -18,7 +18,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.edde746.plezy.app.AppSession
 import com.edde746.plezy.presentation.explore.ExploreRowBody
-import com.edde746.plezy.presentation.explore.toCatalogCard
 import com.edde746.plezy.presentation.layout.CardShape
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.strings.T
@@ -38,7 +37,6 @@ import dev.edde746.focus.RestoreFocus
 import dev.edde746.focus.rememberFocus
 import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.icons.PlezyIcons
-import com.edde746.plezy.ui.navigation.statusBarOverlap
 import com.edde746.plezy.ui.probe.layoutProbe
 import com.edde746.plezy.ui.theme.LocalAppearance
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
@@ -61,7 +59,7 @@ fun ExploreRowScreen(app: AppSession, route: Route.ExploreRow, modifier: Modifie
     val memory = rememberFocusMemory()
     CatalogMenuHost(menu, actions, onMessage = { message = it }, modifier.fillMaxSize().layoutProbe("exploreRow", reportsFocus = false)) {
         val grid = rememberLazyGridState()
-        Column(Modifier.fillMaxSize().padding(top = statusBarOverlap)) {
+        Column(Modifier.fillMaxSize()) {
             ScreenHeader(state.title, onBack = { app.navigator.back() }, contentTitle = true, titleLines = 2, scrolled = { grid.canScrollBackward }) {
                 SortChip(state.sortMenu, store::pickSort, "exploreRow.sort", rows = "exploreRow.sort")
             }
@@ -73,8 +71,8 @@ fun ExploreRowScreen(app: AppSession, route: Route.ExploreRow, modifier: Modifie
                     is ExploreRowBody.Items -> if (body.loading) {
                         LoadingState()
                     } else {
-                        val now = remember(body) { Clock.System.now() }
-                        val cards = remember(body, posterPx) { body.items.mapNotNull { it.toCatalogCard(now, posterPx, 0) } }
+                        val now = remember(state) { Clock.System.now() }
+                        val cards = rememberCatalogCards(body.items, now, posterPx)
                         val dimens = LocalPlezyDimens.current
                         MediaGrid(
                             cards.size,

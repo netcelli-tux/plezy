@@ -59,7 +59,7 @@ val DiscographyGroupKind.title: String
 class ArtistStore internal constructor(private val screens: MusicScreens, private val route: Route.MusicArtist, parentScope: CoroutineScope) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(ArtistUiState())
-    private val backend = screens.backend(route.serverId)
+    private val backend get() = screens.backend(route.serverId)
     private var artist: MediaItem? = null
     private var albums: Map<String, MediaItem> = emptyMap()
     private var downloadedTracks: List<MediaItem>? = null
@@ -69,10 +69,11 @@ class ArtistStore internal constructor(private val screens: MusicScreens, privat
 
     init {
         load()
+        screens.onceConnected(route.serverId, scope) { if (mutableState.value.load != LoadState.CONTENT) retry() }
     }
 
     fun retry() {
-        mutableState.update { it.copy(load = LoadState.LOADING, error = null) }
+        mutableState.update { it.copy(load = LoadState.LOADING, error = null, offline = false) }
         load()
     }
 
@@ -165,7 +166,7 @@ class ArtistStore internal constructor(private val screens: MusicScreens, privat
             id = route.id,
             backend = first.backend,
             kind = MediaKind.ARTIST,
-            title = first.grandparentTitle,
+            title = first.trackArtist?.takeIf { it.id == route.id }?.tag ?: first.grandparentTitle,
             thumbPath = first.grandparentThumbPath,
             serverId = route.serverId,
         )
@@ -177,7 +178,7 @@ class ArtistStore internal constructor(private val screens: MusicScreens, privat
                 backend = track.backend,
                 kind = MediaKind.ALBUM,
                 title = track.albumTitle,
-                parentId = route.id,
+                parentId = track.grandparentId,
                 parentTitle = track.grandparentTitle,
                 year = track.year,
                 thumbPath = track.parentThumbPath,

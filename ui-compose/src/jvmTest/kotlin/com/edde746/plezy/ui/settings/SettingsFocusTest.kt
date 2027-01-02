@@ -28,12 +28,12 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import androidx.navigationevent.DirectNavigationEventInput
 import androidx.navigationevent.NavigationEventDispatcher
-import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.presentation.settings.LogEntryUi
 import com.edde746.plezy.presentation.settings.LogsStore
 import com.edde746.plezy.presentation.settings.LogsUiState
+import com.edde746.plezy.presentation.settings.SettingChoiceOption
 import com.edde746.plezy.presentation.settings.SettingLinkRow
 import com.edde746.plezy.presentation.settings.SettingRow
 import com.edde746.plezy.presentation.settings.SettingSlot
@@ -44,6 +44,7 @@ import com.edde746.plezy.presentation.settings.SettingsPageStore
 import com.edde746.plezy.presentation.settings.SettingsPageUiState
 import com.edde746.plezy.ui.adaptive.AdaptiveLayout
 import dev.edde746.focus.LocalOverlayOpeners
+import com.edde746.plezy.ui.backOwner
 import com.edde746.plezy.ui.components.OverlayHostBox
 import com.edde746.plezy.ui.components.PlezyButton
 import com.edde746.plezy.ui.components.SystemBackHandler
@@ -140,11 +141,7 @@ class SettingsFocusTest {
      * Logs pushed over it, which the system's back leaves as the navigation's does.
      */
     private fun ComposeUiTest.hub() = setContent {
-        val owner = remember {
-            object : NavigationEventDispatcherOwner {
-                override val navigationEventDispatcher = dispatcher
-            }
-        }
+        val owner = remember { backOwner(dispatcher) }
         CompositionLocalProvider(LocalNavigationEventDispatcherOwner provides owner, LocalLayoutProbe provides probe) {
             PlezyTheme {
                 Box(Modifier.size(1280.dp, 720.dp)) {
@@ -195,6 +192,7 @@ class SettingsFocusTest {
         override fun choose(id: String, optionId: String) = Unit
         override fun setNumber(id: String, text: String): String? = null
         override fun checkNumber(id: String, text: String): String? = null
+        override fun numberChoices(id: String) = emptyList<SettingChoiceOption>()
         override fun setSlider(id: String, value: Double) = Unit
         override fun setChecked(id: String, checkedIds: List<String>) = Unit
         override fun submitText(id: String, text: String): String? = null

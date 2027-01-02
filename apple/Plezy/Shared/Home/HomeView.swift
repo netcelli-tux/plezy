@@ -10,14 +10,17 @@ import PlezyKit
 /// The shortcuts stay above them in every state, their row's place kept until it shows whole. A card opens its item
 /// (Continue Watching's play directly, asking first which copy when the row merged several); its menu is the item's
 /// (`MediaMenu`); a hub with more opens its View all from its heading's link or its last card (`HubShelf`). On Apple TV
-/// and wide windows the focused item's backgrounds fade in and turn behind the top of the page (`Backdrop`).
+/// and wide windows the focused item's backgrounds fade in and turn behind the top of the page (`Backdrop`). With Show
+/// Artwork on Home (Apple TV, off at first) they show sharp, and the focused item's logo, facts and summary stand above
+/// the first shelf (`HomeArtworkHeader`).
 ///
 /// Focus: on Apple TV the first card (Continue Watching's, else the first hub's) takes focus once Home has one, held
 /// while Home loads, unless the user moved focus while Home was on top (the tab bar, a shortcut): a first focus asked
 /// for while another screen is over Home (the profile picker after a switch) lands when that screen goes
-/// (`ScreenFirstFocus`); Up from the top shelf reaches the tab bar. Off Apple TV nothing has focus under touch; Tab into
-/// the page lands on that same first card, from where the arrows move along and between the shelves. A card's row changing under focus (Continue Watching moving
-/// the card just played to its front) keeps focus on it (`followFocus`).
+/// (`ScreenFirstFocus`); Up from the top shelf reaches the tab bar, and Menu on a lower shelf's card brings focus back
+/// to that first card. Off Apple TV nothing has focus under touch; Tab into the page lands on that same first card, from
+/// where the arrows move along and between the shelves. A card's row changing under focus (Continue Watching moving the
+/// card just played to its front) keeps focus on it (`followFocus`).
 struct HomeView: View {
     let app: AppModel
     let route: any Route
@@ -34,6 +37,10 @@ struct HomeView: View {
     @State private var lastFocus: String?
     /// The card focus is on, whose backgrounds the backdrop shows once focus rests.
     @State private var backdropCard: MediaCardUi?
+    #if os(tvOS)
+    /// Menu on a lower shelf's card asked for the top: Home scrolls there and the first card takes focus, once.
+    @State private var toTop = false
+    #endif
     @Environment(\.formFactor) private var formFactor
     @Environment(\.dimens) private var dimens
 
@@ -47,14 +54,24 @@ struct HomeView: View {
         if let model {
             let state = model.state.state
             let store = model.store
-            page(state: state, store: store)
+            Group {
+                #if os(tvOS)
+                ScrollViewReader { proxy in
+                    page(state: state, store: store)
+                        .onChange(of: toTop) { _, asked in if asked { proxy.scrollTo(Self.topId, anchor: .top) } }
+                }
+                #else
+                page(state: state, store: store)
+                #endif
+            }
                 .background(alignment: .top) {
                     if formFactor != .compact {
                         // Its backgrounds, else its own artwork unless blurred (a spoiler), else none.
                         Backdrop(
                             key: backdropCard?.id,
                             backdrops: backdropCard.map { $0.backdrops.isEmpty ? [$0.blurred ? nil : $0.artwork].compactMap { $0 } : $0.backdrops } ?? [],
-                            underTabBar: formFactor == .tv
+                            underTabBar: formFactor == .tv && !showsArtwork,
+                            clear: showsArtwork
                         )
                     }
                 }
@@ -92,6 +109,17 @@ struct HomeView: View {
                 }
                 #if os(tvOS)
                 .firstFocus(firstFocus, to: firstCard(state.rows), isTop: app.isTop(route), focus: $focus, hold: 1.5)
+                // Menu on a card below the first shelf brings focus back to the first card, at the top; from there the
+                // system's own (the sidebar, else leaving).
+                .onExitCommand(perform: inLowerShelf(state.rows) ? { toTop = true } : nil)
+                .task(id: toTop) {
+                    // Once the first shelf is laid out again at the top; the request is used up either way.
+                    guard toTop else { return }
+                    await FocusRestore.restore($focus, to: firstCard(model.state.state.rows), replacing: true)
+                    toTop = false
+                }
+                // Home going (a page opened over it) drops a request still running: coming back keeps the opener.
+                .onDisappear { toTop = false }
                 #endif
                 .task { await model.state.observe() }
                 // Home leaving closes the Server Tasks panel. Here, not on its chip: the shelves' lazy stack can make the
@@ -101,9 +129,21 @@ struct HomeView: View {
         }
     }
 
+    /// Show Artwork on Home, Apple TV's alone: elsewhere a settings file may bring it, with no row to turn it off.
+    private var showsArtwork: Bool {
+        #if os(tvOS)
+        app.appearance.state.showHomeArtwork
+        #else
+        false
+        #endif
+    }
+
     private func page(state: HomeUiState, store: HomeStore) -> some View {
         ScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: dimens.sectionSpacing) {
+                if showsArtwork, state.load == .loading || state.load == .content {
+                    HomeArtworkHeader(card: backdropCard ?? state.rows.first?.items.first)
+                }
                 if let continueWatching = state.continueWatching {
                     shelf(continueWatching, store: store)
                 } else if state.load == .loading {
@@ -135,6 +175,9 @@ struct HomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home.rail")
+            #if os(tvOS)
+            .id(Self.topId)
+            #endif
         }
         .scrollIndicators(.hidden)
         .scrollMemory(ScrollMemory.of(store))
@@ -156,10 +199,21 @@ struct HomeView: View {
         )
     }
 
+    #if os(tvOS)
+    /// The page's content, which Menu on a lower shelf's card scrolls to the top of.
+    private static let topId = "home.top"
+    #endif
+
     /// The first card on the page: Continue Watching's, else the first hub's.
     private func firstCard(_ rows: [HubUi]) -> String? {
         guard let hub = rows.first, let card = hub.items.first else { return nil }
         return HubShelf.focusKey(hub: hub, card: card)
+    }
+
+    /// Focus is on a card of a shelf below the first.
+    private func inLowerShelf(_ rows: [HubUi]) -> Bool {
+        guard let focus, let first = rows.first, focus.contains("|") else { return false }
+        return !focus.hasPrefix("\(first.id)|")
     }
 
     /// The card whose focus key is `key`.
@@ -197,6 +251,57 @@ struct HomeView: View {
     }
 }
 
+/// The focused item (`card`) above Home's first shelf: its logo or title, its facts and three lines of its summary, over
+/// its artwork (`Backdrop`). It follows focus once focus rests, as the artwork does, and keeps its height whatever the
+/// item has, so the shelves stay put. Identifier `home.artwork`.
+private struct HomeArtworkHeader: View {
+    let card: MediaCardUi?
+
+    @State private var shown: MediaCardUi?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let card = shown ?? card {
+                DetailTitleArt(name: card.title, logo: card.logo, centered: false, maxWidth: 700, maxHeight: 180, fontSize: 64)
+                if let metadata = card.metadata {
+                    HStack(spacing: 10) {
+                        ForEach(Array(metadata.components(separatedBy: " • ").enumerated()), id: \.offset) { index, part in
+                            if index > 0 { Text("·") }
+                            if part == card.contentRating {
+                                Text(part)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Palette.onBackground, lineWidth: 1.5))
+                            } else {
+                                Text(part)
+                            }
+                        }
+                    }
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Palette.onBackground)
+                    .lineLimit(1)
+                }
+                if let summary = card.summary {
+                    Text(summary)
+                        .font(.body)
+                        .foregroundStyle(Palette.onBackdropVariant)
+                        .lineLimit(3)
+                }
+            }
+        }
+        .frame(width: 880, height: 380, alignment: .bottomLeading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([(shown ?? card)?.title, (shown ?? card)?.metadata, (shown ?? card)?.summary].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityIdentifier("home.artwork")
+        .task(id: card) {
+            if shown != nil { try? await Task.sleep(for: .milliseconds(350)) }
+            guard !Task.isCancelled else { return }
+            shown = card
+        }
+    }
+}
+
 /// The servers Home shows without (`HomeUiState.failedServers`, an `ErrorLine`) over Retry, its spinner while a pass
 /// runs (`HomeUiState.retrying`), at the shelves' leading edge: a focus section as wide as the shelves, so Up from any
 /// card of the first hub reaches Retry. Identifiers `home.failedServers`, `home.failedServers.retry`.
@@ -214,7 +319,7 @@ private struct FailedServersNotice: View {
                 title: T.shared.common.retry, id: "home.failedServers.retry", fullWidth: false,
                 icon: Image(systemName: "arrow.clockwise")
                     .opacity(retrying ? 0 : 1)
-                    .overlay { if retrying { ProgressView().controlSize(.small) } },
+                    .overlay { if retrying { ProgressView().controlSize(.small).accessibilityHidden(true) } },
                 action: onRetry
             )
             .accessibilityValue(retrying ? T.shared.common.loading : "")
@@ -259,5 +364,40 @@ private struct CopyPickerDialog: ViewModifier {
                 picker = observer
                 await observer.observe()
             }
+    }
+}
+
+/// A logo or title for the Home artwork header: the item's clear logo fitted in the given size, or
+/// its title in bold text when there is no logo.
+private struct HomeLogoOrTitle: View {
+    let title: String
+    let logo: Artwork?
+    let maxWidth: CGFloat
+    let maxHeight: CGFloat
+    let fontSize: CGFloat
+
+    @ScaledMetric(relativeTo: .largeTitle) private var scale: CGFloat = 1
+    @State private var failed = false
+
+    var body: some View {
+        let text = Text(title)
+            .font(.system(size: fontSize * scale, weight: .bold))
+            .foregroundStyle(Palette.onBackground)
+            .multilineTextAlignment(.leading)
+            .lineLimit(3)
+            .minimumScaleFactor(0.6)
+        if let logo, !failed {
+            RemoteImage(artwork: logo, contentMode: .fit, alignment: .bottomLeading, logo: .title) { failed in
+                if failed { text.frame(maxHeight: .infinity, alignment: .bottom) }
+            } onResult: { outcome in
+                failed = outcome != .loaded
+            }
+            .frame(maxWidth: maxWidth, minHeight: maxHeight / 2, maxHeight: maxHeight)
+            .accessibilityElement()
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(.isHeader)
+        } else {
+            text
+        }
     }
 }

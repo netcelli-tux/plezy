@@ -136,10 +136,14 @@ final class SettingsStoreModel<Store, State> {
 
 /// A settings page's frame: the hub's title as its navigation title, for Back's menu (the hub's form shows it at its
 /// top on iPhone and iPad, `settingsTitleInContent`, and on the Mac; before iOS 18 iPhone's bar shows it large; Apple
-/// TV's tab bar names the hub), a pushed page's in the navigation bar. `id` is the page's accessibility identifier.
+/// TV's tab bar names the hub), a pushed page's in the navigation bar. On Apple TV the page sits beside the side pane
+/// (`settingsSidePane`), but for one of long texts (`pane` false). `id` is the page's accessibility identifier.
 struct SettingsPageFrame<Content: View>: View {
     let title: String
     var hub = false
+    var pane = true
+    /// What the side pane says while the focused row has nothing to say.
+    var about: String?
     let id: String
     @ViewBuilder let content: () -> Content
 
@@ -147,9 +151,11 @@ struct SettingsPageFrame<Content: View>: View {
         Group {
             if hub {
                 content()
+                    .settingsSidePane()
                     .navigationTitle(title)
             } else {
                 content()
+                    .settingsSidePane(shown: pane, about: about)
                     .pageTitle(title)
             }
         }
@@ -209,7 +215,7 @@ private struct SettingsRowsContent: View {
         let state = model.state.state
         let store = model.store
         let groups = shownGroups(state)
-        SettingsPageFrame(title: state.title, hub: page == .hub, id: page.probe) {
+        SettingsPageFrame(title: state.title, hub: page == .hub, about: page == .about ? nil : state.header, id: page.probe) {
             if state.loading {
                 LoadingStateView()
             } else if let empty = state.empty {
@@ -235,7 +241,7 @@ private struct SettingsRowsContent: View {
                     }
                     #endif
                     if page == .hub { SettingsProfileSection(app: app) }
-                    if let header = state.header {
+                    if let header = state.header, !showsHeaderInPane {
                         Section {
                             if page == .about { AboutHeader(header: header) } else { SettingsNote(text: header) }
                         }
@@ -248,7 +254,7 @@ private struct SettingsRowsContent: View {
                                     .focused($focused, equals: row.id)
                             }
                         } header: {
-                            if let header = shown.group.header { Text(header) }
+                            if let header = shown.group.header { SettingsSectionHeader(header) }
                         } footer: {
                             // What every row of the group does, said once.
                             if let footer = shown.group.footer {
@@ -279,10 +285,19 @@ private struct SettingsRowsContent: View {
             if let row { model.lastFocused = row }
         }
         .task(id: state.loading) {
-            guard !state.loading, page != .hub || !FocusRestore.focusInChrome else { return }
+            guard !state.loading else { return }
             let target = model.lastFocused ?? groups.first?.rows.first?.id
             await FocusRestore.restore($focused, to: target, hold: 0.5, replacing: model.lastFocused != nil)
         }
+        #endif
+    }
+
+    /// Apple TV: the side pane says a page's header, but About's, which heads its form.
+    private var showsHeaderInPane: Bool {
+        #if os(tvOS)
+        page != .about
+        #else
+        false
         #endif
     }
 
@@ -326,6 +341,7 @@ private struct SettingsProfileSection: View {
     let app: AppModel
 
     @Environment(\.formFactor) private var formFactor
+    @Environment(\.settingsBesidePane) private var besidePane
     @State private var offlineChoice = false
 
     init(app: AppModel) {
@@ -335,7 +351,7 @@ private struct SettingsProfileSection: View {
     var body: some View {
         let state = app.userMenu.state
         let name = state.active?.name ?? T.shared.profiles.sectionTitle
-        let avatarSize: CGFloat = formFactor == .tv ? 72 : 44
+        let avatarSize: CGFloat = 44
         let offline = app.shell.state.offline
         Section {
             Button { if offline { offlineChoice = true } else { openPicker() } } label: {
@@ -343,20 +359,20 @@ private struct SettingsProfileSection: View {
                     ProfileAvatar(name: name, url: state.active?.avatarUrl, size: avatarSize).offlineMark(offline, side: avatarSize)
                     VStack(alignment: .leading, spacing: 2) {
                         title(name, locked: state.active?.locked == true)
-                        Text(T.shared.screens.switchProfile).font(.footnote).mutedForeground()
+                        if !besidePane { Text(T.shared.screens.switchProfile).font(.footnote).mutedForeground() }
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    if besidePane { Text(T.shared.screens.switchProfile).mutedForeground() }
                     Image(systemName: "chevron.forward")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, besidePane ? 0 : 4)
                 .contentShape(Rectangle())
             }
             .formRowButtonStyle()
-            .disabled(state.switching)
             .accessibilityValue(offline ? T.shared.downloads.syncRuleOffline : "")
             .accessibilityIdentifier("settings.profile.switch")
             .entriesDialog(
@@ -385,12 +401,12 @@ private struct SettingsProfileSection: View {
     }
 
     private func openPicker() {
-        app.navigator.navigate(route: RouteProfilePicker(required: false, manage: false))
+        app.navigator.navigate(route: RouteProfilePicker(required: false, manage: false, covers: false))
     }
 
     private func title(_ name: String, locked: Bool) -> some View {
         HStack(spacing: 6) {
-            Text(name).font(.headline).lineLimit(formFactor == .tv ? 1 : nil)
+            Text(name).font(besidePane ? .body : .headline).lineLimit(formFactor == .tv ? 1 : nil)
             if locked {
                 Image(systemName: "lock.fill").font(.footnote).mutedForeground()
             }
@@ -459,7 +475,7 @@ struct SettingsEvents: ViewModifier {
 
     @State private var dialog: SettingsDialog?
     @State private var editing: SettingTextRow?
-    @State private var toast: String?
+    @State private var toast: SettingsEventMessage?
     #if !os(tvOS)
     @State private var export: (name: String, file: SettingsFile)?
     @State private var importing = false
@@ -472,7 +488,7 @@ struct SettingsEvents: ViewModifier {
             .task {
                 for await event in events { handle(event) }
             }
-            .toast(toast, id: "settings.toast") { toast = nil }
+            .toast(toast?.text, id: "settings.toast", isError: toast?.error == true) { toast = nil }
             .confirmation(confirmation, onConfirm: confirm, onCancel: { dialog = nil })
             .appSheet(item: editing, onDismiss: { editing = nil }) { row in
                 SettingTextSheet(
@@ -507,16 +523,16 @@ struct SettingsEvents: ViewModifier {
                 let font = importingFont
                 let unreadable = font ? T.shared.subtitlingStyling.notAFont : T.shared.settings.importSettingsInvalidFile
                 guard case .success(let urls) = result, let url = urls.first else {
-                    toast = unreadable
+                    toast = SettingsEventMessage(text: unreadable, error: true)
                     return
                 }
                 Task {
                     if font, let data = await importedData(url) {
-                        store?.imported(bytes: KotlinByteArray.of(data))
+                        store?.imported(bytes: DataBytesKt.bytesOf(data: data))
                     } else if !font, let text = await importedText(url) {
-                        store?.imported(bytes: KotlinByteArray.of(Data(text.utf8)))
+                        store?.imported(bytes: DataBytesKt.bytesOf(data: Data(text.utf8)))
                     } else {
-                        toast = unreadable
+                        toast = SettingsEventMessage(text: unreadable, error: true)
                     }
                 }
             } onCancellation: {
@@ -539,7 +555,7 @@ struct SettingsEvents: ViewModifier {
             #if os(tvOS)
             store?.exported(saved: false, error: nil)
             #else
-            export = (save.fileName, SettingsFile(data: save.bytes.data))
+            export = (save.fileName, SettingsFile(data: DataBytesKt.dataOf(bytes: save.bytes)))
             #endif
         case .openFile, .openFontFile:
             #if os(tvOS)
@@ -550,8 +566,9 @@ struct SettingsEvents: ViewModifier {
             #endif
         case .clearImageCache:
             ImagePipeline.shared.cache.removeAll()
+            LastMade.removeAll()
         case .message(let message):
-            toast = message.text
+            toast = message
         case .openUrl(let link):
             app.session.openUrl(url: link.url)
         case .updateAvailable(let update):
@@ -608,33 +625,7 @@ struct SettingsEvents: ViewModifier {
         case .update(let update):
             if let url = update.url { app.session.openUrl(url: url) }
         case .uploaded(let id):
-            copyToClipboard(id)
+            Pasteboard.copy(id)
         }
-    }
-}
-
-/// Puts `text` on the system's clipboard; Apple TV has none.
-func copyToClipboard(_ text: String) {
-    #if os(iOS)
-    UIPasteboard.general.string = text
-    #elseif os(macOS)
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(text, forType: .string)
-    #endif
-}
-
-extension KotlinByteArray {
-    /// The bytes as `Data`.
-    var data: Data {
-        Data((0..<size).map { UInt8(bitPattern: get(index: $0)) })
-    }
-
-    /// `data` as a Kotlin byte array.
-    static func of(_ data: Data) -> KotlinByteArray {
-        let bytes = KotlinByteArray(size: Int32(data.count))
-        for (index, byte) in data.enumerated() {
-            bytes.set(index: Int32(index), value: Int8(bitPattern: byte))
-        }
-        return bytes
     }
 }

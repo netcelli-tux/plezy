@@ -1,10 +1,11 @@
 package com.edde746.plezy.downloads
 
+import com.edde746.plezy.app.DownloadsOfflineCollection
 import com.edde746.plezy.backend.FakeMediaBackend
-import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus.COMPLETED
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus.DOWNLOADING
+import com.edde746.plezy.data.downloads.DownloadedMediaStatus.PAUSED
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus.QUEUED
 import com.edde746.plezy.data.downloads.SyncRuleFilter
 import com.edde746.plezy.data.downloads.SyncRuleTarget
@@ -16,30 +17,33 @@ import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.SpecialsOrdering
 import com.edde746.plezy.servers.FakeWatchClients
-import com.edde746.plezy.servers.InMemoryOfflineWatchQueue
 import com.edde746.plezy.servers.OfflineWatchProvider
-import com.edde746.plezy.servers.OfflineWatchSyncService
-import com.edde746.plezy.servers.RecordingTrackers
+import com.edde746.plezy.servers.RecordingBackend
 import com.edde746.plezy.servers.ToggleOfflineMode
 import com.edde746.plezy.servers.WatchStateChangeType
 import com.edde746.plezy.servers.WatchStateEvent
 import com.edde746.plezy.servers.WatchStateNotifier
-import com.edde746.plezy.servers.WatchedThresholdSource
+import com.edde746.plezy.servers.offlineWatchSync
+import com.edde746.plezy.servers.watchActions
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.strings.T
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 
 class DownloadsControllerTest {
     private var harness: ControllerHarness? = null
@@ -63,6 +67,73 @@ class DownloadsControllerTest {
 
     private fun DownloadsController.changeCount() = changes.value
 
+    /** A download 40 % done whose server went away: its task `t1` waits for the server. A requeued one stays queued. */
+    private suspend fun waitingHarness(): Pair<ControllerHarness, FakeNativeDownloader> {
+        val downloader = FakeNativeDownloader()
+        val dms = DmsHarness.create()
+        val h = ControllerHarness(dms, downloader, managerOf = { dms.manager(downloader = downloader, queueProcessorOverride = {}) }).also { harness = it }
+        h.controller.ensureInitialized()
+        h.seed(mapOf("srv:m" to progress("srv:m", DOWNLOADING, percent = 40, bytes = 400, total = 1000)), mapOf("srv:m" to movie("m")))
+        h.dms.library.updateBgTaskId("srv:m", "t1")
+        val task = downloadTask("t1", "srv:m")
+        downloader.holds(task, status = TaskStatus.ENQUEUED)
+        h.dms.report(downloader, TaskStatusUpdate(task, TaskStatus.ENQUEUED, waitingForServer = true))
+        return h to downloader
+    }
+
+    @Test
+    fun aPartDoneDownloadWhoseServerIsAwayReadsQueuedAndRetriesOnRequest() = runTest {
+        val (h, downloader) = waitingHarness()
+        suspend fun reads(status: DownloadedMediaStatus, waiting: Boolean) = until {
+            h.controller.downloads["srv:m"]?.let { it.status == status && it.waitingForServer == waiting && it.progress == 40 } == true
+        }
+        reads(QUEUED, waiting = true)
+        h.controller.loadPersistedDownloads()
+        reads(QUEUED, waiting = true)
+
+        h.controller.retryDownload("srv:m", FakeMediaBackend("srv"))
+
+        assertTrue("retryUnreachable" in downloader.calls)
+        assertEquals(emptyList(), downloader.cancelledIds, "what arrived stays")
+        h.dms.report(downloader, TaskProgressUpdate(downloadTask("t1", "srv:m"), 0.4, 1000, 100, 400))
+        reads(DOWNLOADING, waiting = false)
+    }
+
+    @Test
+    fun aDownloadWaitingForItsServerPausesAndCancels() = runTest {
+        val (h, downloader) = waitingHarness()
+        until { h.controller.downloads["srv:m"]?.waitingForServer == true }
+        downloader.pauseHandler = { true }
+
+        h.controller.pauseDownload("srv:m")
+
+        until { h.controller.downloads["srv:m"]?.status == PAUSED }
+        assertFalse(h.controller.downloads.getValue("srv:m").waitingForServer)
+        assertEquals("t1", h.dms.library.getBgTaskId("srv:m"), "resuming continues its task")
+
+        h.controller.cancelDownload("srv:m")
+        assertTrue(h.controller.downloads.isEmpty())
+        assertTrue("t1" in downloader.cancelledIds)
+    }
+
+    @Test
+    fun aDownloadWaitingForItsServerFailsWhenTheDeviceFillsUpAndStartsOverOnRetry() = runTest {
+        val (h, downloader) = waitingHarness()
+        until { h.controller.downloads["srv:m"]?.waitingForServer == true }
+        h.dms.data.insertDownload("srv", "other", status = DOWNLOADING)
+        h.dms.library.updateBgTaskId("srv:other", "t2")
+
+        h.dms.report(downloader, TaskStatusUpdate(downloadTask("t2", "srv:other"), TaskStatus.FAILED, TaskException.FileSystem(StorageFloor.REFUSAL)))
+        h.controller.loadPersistedDownloads()
+
+        val failed = h.controller.downloads.getValue("srv:m")
+        assertEquals(DownloadedMediaStatus.FAILED, failed.status)
+        assertFalse(failed.waitingForServer)
+        h.controller.retryDownload("srv:m", FakeMediaBackend("srv"))
+        assertEquals(QUEUED.code, h.dms.library.getDownloadedMedia("srv:m")?.status)
+        assertFalse("retryUnreachable" in downloader.calls)
+    }
+
     // Initial state
 
     @Test
@@ -75,27 +146,9 @@ class DownloadsControllerTest {
         assertTrue(c.downloadedMovies.isEmpty())
         assertNull(c.getMetadata("srv:none"))
         assertNull(c.getProgress("srv:none"))
-        assertFalse(c.isDownloaded("srv:none"))
-        assertFalse(c.isDownloading("srv:none"))
-        assertFalse(c.isQueued("srv:none"))
         assertFalse(c.isQueueing("srv:none"))
         assertFalse(c.hasSyncRule("srv:none"))
         assertNull(c.getSyncRule("srv:none"))
-    }
-
-    @Test
-    fun logoutDetachesOwnershipWithoutDeletingPhysicalDownloads() = runTest {
-        val h = harness()
-        h.dms.data.insertDownload("srv", "preserved", status = COMPLETED)
-        h.dms.library.addDownloadOwner("test-profile", "srv:preserved")
-        h.load()
-        assertTrue("srv:preserved" in h.controller.downloads)
-
-        h.controller.detachDownloadsForLogout()
-
-        assertNotNull(h.dms.library.getDownloadedMedia("srv:preserved"))
-        assertTrue(h.dms.library.getValidDownloadOwnersForKey("srv:preserved").isEmpty())
-        assertTrue(h.controller.downloads.isEmpty())
     }
 
     @Test
@@ -256,10 +309,9 @@ class DownloadsControllerTest {
         val season = c.createSyncRule(srv, "s", SyncRuleTarget.SEASON, 0)
         kotlin.test.assertFails { DownloadsController.validateSyncRuleOptions(list, episodeCount = 3) }
         kotlin.test.assertFails { DownloadsController.validateSyncRuleOptions(season, downloadFilter = SyncRuleFilter.ALL) }
-        kotlin.test.assertFails { DownloadsController.validateSyncRuleOptions(season, includeSpecials = false) }
         kotlin.test.assertFails { DownloadsController.validateSyncRuleOptions(season, episodeCount = -1) }
-        DownloadsController.validateSyncRuleOptions(list, downloadFilter = SyncRuleFilter.ALL, mediaIndex = 1)
-        DownloadsController.validateSyncRuleOptions(season, episodeCount = 0, mediaIndex = 2)
+        DownloadsController.validateSyncRuleOptions(list, downloadFilter = SyncRuleFilter.ALL)
+        DownloadsController.validateSyncRuleOptions(season, episodeCount = 0)
     }
 
     // Ownership and queueing
@@ -451,7 +503,7 @@ class DownloadsControllerTest {
         withContext(h.dms.main) {}
 
         assertTrue(progress.events.isNotEmpty(), "the deletion reported progress")
-        assertNull(h.controller.getDeletionProgress("srv:m"))
+        assertNull(h.controller.deletionProgress.value["srv:m"])
         assertNotNull(h.dms.library.getDownloadedMedia("srv:m"), "the download stays for a retry")
     }
 
@@ -500,6 +552,11 @@ class DownloadsControllerTest {
 
         c.onProgressUpdate(progress("srv:e2", DownloadedMediaStatus.FAILED))
         assertEquals(DownloadedMediaStatus.PARTIAL, c.getProgress("srv:show")?.status)
+
+        c.onProgressUpdate(progress("srv:e2", DownloadedMediaStatus.PAUSED))
+        assertEquals(DownloadedMediaStatus.PAUSED, c.getProgress("srv:show")?.status)
+        c.onProgressUpdate(progress("srv:e1", DownloadedMediaStatus.PAUSED))
+        assertEquals(DownloadedMediaStatus.PAUSED, c.getProgress("srv:show")?.status)
     }
 
     @Test
@@ -667,14 +724,14 @@ class DownloadsControllerTest {
         val h = harness()
         h.seed(downloads = listOf("srv:a", "srv:b", "up:c").associateWith { progress(it, DownloadedMediaStatus.FAILED) })
 
-        val unreachable = h.controller.retryDownloads(listOf("srv:a", "srv:b", "up:c")) { key -> FakeMediaBackend("up").takeIf { key.startsWith("up:") } }
+        val result = h.controller.retryDownloads(listOf("srv:a", "srv:b", "up:c")) { key -> FakeMediaBackend("up").takeIf { key.startsWith("up:") } }
 
-        assertEquals(2, unreachable)
+        assertEquals(2, result.unreachable)
     }
 
     // Collections
 
-    private class CollectionsBackend(var memberships: List<CollectionMembership>) : FakeMediaBackend("srv") {
+    private open class CollectionsBackend(var memberships: List<CollectionMembership>) : FakeMediaBackend("srv") {
         var failure: Exception? = null
         val lookups = mutableListOf<Set<String>>()
 
@@ -688,11 +745,19 @@ class DownloadsControllerTest {
             return memberships
         }
 
+        override suspend fun stampLibrary(item: MediaItem): MediaItem = item
+
         override fun resolveDownloadArtwork(item: MediaItem) = emptyList<com.edde746.plezy.backend.DownloadArtworkSpec>()
     }
 
+    /** A signed-in server with the collection `dune`; what is queued stays queued. */
     private suspend fun collectionsHarness(): Pair<ControllerHarness, CollectionsBackend> {
-        val h = harness()
+        val downloader = FakeNativeDownloader()
+        val dms = DmsHarness.create()
+        val h = ControllerHarness(dms, downloader, managerOf = { servers ->
+            dms.manager(clientResolver = { id, _ -> servers.client(id) }, downloader = downloader, queueProcessorOverride = {})
+        }).also { harness = it }
+        h.controller.ensureInitialized()
         val client = CollectionsBackend(listOf(CollectionMembership(testMediaItem("dune", MediaKind.COLLECTION, "srv", title = "dune"), listOf("dune-1", "dune-2"))))
         h.servers.register(client)
         return h to client
@@ -721,6 +786,35 @@ class DownloadsControllerTest {
     }
 
     @Test
+    fun rulesAndCollectionsWaitUntilTheServersAreTheProfilesOwn() = runTest {
+        val (h, lastProfiles) = collectionsHarness()
+        h.seedMovies(listOf("dune-1", "dune-2"))
+        val listed = mutableListOf<String>()
+        class Listed(val user: String) : CollectionsBackend(emptyList()) {
+            override suspend fun fetchPlaylistPage(id: String, start: Int?, size: Int?): LibraryPage<MediaItem> {
+                listed += user
+                return LibraryPage(emptyList(), 0, 0)
+            }
+        }
+        h.controller.createSyncRule(srv, "playlist-1", SyncRuleTarget.PLAYLIST, 0)
+        h.servers.register(Listed("last"))
+        h.servers.own.binding = CompletableDeferred()
+
+        val passes = listOf(
+            launch(Dispatchers.Unconfined) { h.sync() },
+            launch(Dispatchers.Unconfined) { h.controller.executeSyncRules(force = true) },
+        )
+        val own = Listed("own")
+        h.servers.register(own)
+        h.servers.own.binding?.complete(Unit)
+        passes.joinAll()
+
+        assertEquals(emptyList(), lastProfiles.lookups)
+        assertEquals(1, own.lookups.size)
+        assertEquals(listOf("own"), listed.distinct())
+    }
+
+    @Test
     fun aFreshRefreshIsSkippedUntilATitleItDidNotCoverIsDownloaded() = runTest {
         val (h, client) = collectionsHarness()
         h.seedMovies(listOf("dune-1", "dune-2"))
@@ -733,6 +827,96 @@ class DownloadsControllerTest {
 
         assertEquals(2, client.lookups.size)
         assertTrue("dune-3" in client.lookups.last())
+    }
+
+    @Test
+    fun aFolderMarksItsFilmsAndTheDownloadedEpisodesOfItsShows() = runTest {
+        val (h, _) = collectionsHarness()
+        val film = movie("dune-1")
+        val episodes = listOf(0, 1, 0).mapIndexed { i, views ->
+            testMediaItem("e${i + 1}", MediaKind.EPISODE, "srv", parentId = "season", grandparentId = "dune-2").copy(viewCount = views)
+        }
+        h.seed(
+            downloads = (episodes + film).associate { it.globalKey to progress(it.globalKey, COMPLETED) },
+            metadata = (episodes + film).associateBy { it.globalKey },
+        )
+        h.sync()
+        val server = RecordingBackend("srv", BackendKind.PLEX)
+        val clients = FakeWatchClients().apply { register(server) }
+        val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
+        val actions = watchActions(h.watchNotifier, clients, downloads = items, profileId = "test-profile")
+        val folder = testMediaItem("dune", MediaKind.COLLECTION, "srv")
+
+        val marked = setDownloadsFolderWatched(h.controller, actions, folder, watched = true)
+        assertEquals(listOf("dune-1", "e1", "e3"), server.watched, "neither the show nor what is watched already")
+        assertEquals(DownloadFeedback(T.messages.markedAsWatched, isError = false), marked)
+        until { h.controller.downloadedCollectionItems(folder.globalKey).all { it.isWatched } }
+
+        clients.register(server, online = false)
+        val queued = setDownloadsFolderWatched(h.controller, actions, folder, watched = false)
+        assertEquals(emptyList(), server.unwatched)
+        assertEquals(DownloadFeedback(T.messages.markedAsUnwatchedOffline, isError = false), queued)
+        until { h.controller.downloadedCollectionItems(folder.globalKey).none { it.isWatched || it.isPartiallyWatched } }
+    }
+
+    @Test
+    fun aFolderDeletionConfirmedAfterAnotherProfileTookOverDeletesNothing() = runTest {
+        val (h, _) = collectionsHarness()
+        h.seedMovies(listOf("dune-1", "dune-2"))
+        h.sync()
+        val folder = DownloadsOfflineCollection(h.controller, watchActions(WatchStateNotifier()), isCurrent = { false })
+        assertFailsWith<CancellationException> { folder.delete(testMediaItem("dune", MediaKind.COLLECTION, "srv")) }
+
+        assertEquals(2, h.dms.library.getDownloadOwnerKeysForProfile("test-profile").size)
+    }
+
+    @Test
+    fun aListQueuedAtOnceRefreshesItsCollectionsOnce() = runTest {
+        val (h, client) = collectionsHarness()
+        val movies = listOf("dune-1", "dune-2", "other").map(::movie)
+        client.items = { id -> movies.firstOrNull { it.id == id } }
+
+        assertEquals(3, h.controller.queueListDownload(movies, client))
+        h.idle()
+
+        assertEquals(listOf(setOf("dune-1", "dune-2", "other")), client.lookups)
+    }
+
+    @Test
+    fun aListCutShortByAProfileSwitchLooksUpNoCollectionsForTheNextProfile() = runTest {
+        val (h, client) = collectionsHarness()
+        val theirs = movie("dune-3")
+        h.seed(mapOf("srv:dune-3" to progress("srv:dune-3", COMPLETED)), mapOf("srv:dune-3" to theirs), owned = emptySet())
+        val movies = listOf("dune-1", "dune-2").map(::movie)
+        client.items = { id ->
+            // The second item is still being fetched as the other profile takes over and its downloads load.
+            if (id == "dune-2") {
+                h.controller.setActiveProfileId(ControllerHarness.OTHER_PROFILE)
+                until { "srv:dune-3" in h.controller.downloads }
+            }
+            movies.firstOrNull { it.id == id }
+        }
+
+        assertEquals(1, h.controller.queueListDownload(movies, client))
+        h.idle()
+
+        assertEquals(emptyList(), client.lookups)
+        assertTrue(h.dms.data.downloadCollections.collections(ControllerHarness.OTHER_PROFILE).isEmpty())
+    }
+
+    @Test
+    fun deletingAShowCountsItsEpisodes() = runTest {
+        val h = harness()
+        val episodes = (1..3).map { testMediaItem("e$it", MediaKind.EPISODE, "srv", grandparentId = "show", grandparentTitle = "Show", parentId = "season") }
+        h.seed(downloads = episodes.associate { it.globalKey to progress(it.globalKey, COMPLETED) }, metadata = episodes.associateBy { it.globalKey })
+        val shown = mutableListOf<DeletionProgress>()
+        val watch = launch(Dispatchers.Unconfined) { h.controller.deletionProgress.collect { all -> all["srv:show"]?.let { shown += it } } }
+
+        h.controller.deleteDownload("srv:show")
+        watch.cancel()
+
+        assertEquals(listOf(0 to 3, 1 to 3, 2 to 3), shown.map { it.currentItem to it.totalItems })
+        assertTrue(h.controller.deletionProgress.value.isEmpty())
     }
 
     @Test
@@ -779,9 +963,60 @@ class DownloadsControllerTest {
         assertEquals(listOf("e1"), owned.map { it.itemId })
         assertEquals(MediaKind.EPISODE, owned.single().kind)
         assertEquals("season", owned.single().parentId)
-        assertEquals("scope", items.downloadedClientScopeId("srv:e1"))
-        items.deleteWatchedDownload("srv:show")
+        assertEquals("scope", items.downloadedClientScopeId(null, "srv:e1"))
+        items.deleteWatchedDownload("srv:show", "test-profile")
         assertEquals(setOf("srv:e1", "srv:e2"), h.dms.library.getAllDownloads().map { it.global_key }.toSet())
+    }
+
+    @Test
+    fun theOfflineWatchViewNamesTheProfilesCompletedEpisodesOfAShowOrSeason() = runTest {
+        val h = harness()
+        suspend fun insert(id: String, season: String, status: DownloadedMediaStatus = COMPLETED, type: String = "episode", serverId: String = "srv", owner: String = "test-profile") {
+            h.dms.data.insertDownload(serverId, id, type = type, status = status, parentRatingKey = season, grandparentRatingKey = "show")
+            h.dms.library.addDownloadOwner(owner, "$serverId:$id")
+        }
+        h.dms.profile("test-profile")
+        h.dms.profile("other-profile")
+        insert("e1", "season-1")
+        insert("e2", "season-2")
+        insert("e3", "season-1", status = DownloadedMediaStatus.QUEUED)
+        insert("e4", "season-1", owner = "other-profile")
+        insert("t1", "season-1", type = "track")
+        insert("e5", "season-1", serverId = "other")
+        val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
+
+        assertEquals(listOf("e1", "e2"), items.downloadedEpisodes("test-profile", srv, "show"))
+        assertEquals(listOf("e1"), items.downloadedEpisodes("test-profile", srv, "season-1"))
+        assertEquals(emptyList(), items.downloadedEpisodes("test-profile", srv, "e1"))
+    }
+
+    @Test
+    fun aDownloadGoesOnlyOnceTheActiveProfileWatchedIt() = runTest {
+        val h = harness()
+        h.seed(mapOf("srv:m" to progress("srv:m", COMPLETED)), mapOf("srv:m" to movie("m")))
+
+        h.controller.deleteWatchedDownload("srv:m", ControllerHarness.OTHER_PROFILE)
+        assertNotNull(h.dms.library.getDownloadOwner("test-profile", "srv:m"))
+
+        h.controller.deleteWatchedDownload("srv:m", "test-profile")
+        assertNull(h.dms.library.getDownloadOwner("test-profile", "srv:m"))
+    }
+
+    @Test
+    fun aSharedDownloadIsReachedAsEachOwnersOwnUser() = runTest {
+        val h = harness()
+        h.dms.data.insertDownload("srv", "m1", type = "movie", status = COMPLETED, clientScopeId = "srv/user-a")
+        h.dms.profile("profile-a")
+        h.dms.profile("profile-b")
+        h.dms.library.addDownloadOwner("profile-a", "srv:m1", "jellyfin", "srv/user-a")
+        h.dms.library.addDownloadOwner("profile-b", "srv:m1", "jellyfin", "srv/user-b")
+        val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
+
+        assertEquals("srv/user-b", items.downloadedClientScopeId("profile-b", "srv:m1"))
+        assertEquals("srv/user-a", items.downloadedClientScopeId("profile-a", "srv:m1"))
+        // A profile that owns no copy of it is no user of it.
+        h.dms.profile("profile-c")
+        assertNull(items.downloadedClientScopeId("profile-c", "srv:m1"))
     }
 
     @Test
@@ -794,22 +1029,8 @@ class DownloadsControllerTest {
         val messages = FlowRecorder(h.controller.autoRemovedMessages, backgroundScope)
         val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
         val notifier = WatchStateNotifier()
-        val sync = OfflineWatchSyncService(
-            queue = InMemoryOfflineWatchQueue(),
-            downloads = items,
-            clients = FakeWatchClients(),
-            notifier = notifier,
-            trackers = RecordingTrackers(),
-            thresholds = object : WatchedThresholdSource {
-                override fun reportsServerThreshold(client: MediaBackend): Boolean = false
-                override fun cachedPercent(serverId: ServerId): Int? = null
-            },
-            offlineMode = ToggleOfflineMode(offline = true),
-            scope = backgroundScope,
-            minSyncInterval = Duration.ZERO,
-            forceSyncOnResume = false,
-            timeSource = testScheduler.timeSource,
-        )
+        val sync = offlineWatchSync(notifier, offlineMode = ToggleOfflineMode(offline = true), downloads = items)
+        sync.setActiveProfileId("test-profile")
         val provider = OfflineWatchProvider(sync, items, notifier, backgroundScope, { SpecialsOrdering.SPECIALS_LAST }, { true })
 
         provider.markAsWatched(srv, "e1")
@@ -834,5 +1055,40 @@ class DownloadsControllerTest {
 
         assertEquals(listOf("e1"), items.downloadedEpisodesForShow("srv:show").map { it.id })
         assertEquals("Pilot", items.metadata("srv:e1")?.title)
+    }
+
+    @Test
+    fun `right after a profile switch the new profiles downloads are waited for`() = runTest {
+        val h = harness()
+        h.seed(mapOf("srv:m" to progress("srv:m", COMPLETED)), mapOf("srv:m" to movie("m")), owned = emptySet())
+        h.dms.library.addDownloadOwner("profile-b", "srv:m")
+        val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
+        val downloaded = withContext(h.dms.main) {
+            h.controller.setActiveProfileId("profile-b")
+            items.isDownloaded("srv:m")
+        }
+        assertTrue(downloaded)
+    }
+
+    @Test
+    fun `a show or season is downloaded once one of its episodes is and a queued title is not`() = runTest {
+        val h = harness()
+        h.seed(
+            downloads = mapOf(
+                "srv:e1" to DownloadProgress("srv:e1", COMPLETED, progress = 100),
+                "srv:e2" to DownloadProgress("srv:e2", DownloadedMediaStatus.QUEUED),
+                "srv:m" to DownloadProgress("srv:m", DownloadedMediaStatus.QUEUED),
+            ),
+            metadata = mapOf(
+                "srv:e1" to episode("e1", show = "show", season = "season"),
+                "srv:e2" to episode("e2", show = "show-2", season = "season-2"),
+                "srv:show-2" to testMediaItem(id = "show-2", kind = MediaKind.SHOW, serverId = "srv", title = "Queued"),
+                "srv:m" to movie("m"),
+            ),
+        )
+        val items = DownloadOfflineWatchItems(h.dms.library) { h.controller }
+
+        for (id in listOf("e1", "season", "show")) assertTrue(items.isDownloaded("srv:$id"), id)
+        for (id in listOf("e2", "season-2", "show-2", "m", "other")) assertFalse(items.isDownloaded("srv:$id"), id)
     }
 }

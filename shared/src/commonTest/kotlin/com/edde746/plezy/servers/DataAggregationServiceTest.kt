@@ -11,11 +11,16 @@ import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaLibrary
+import com.edde746.plezy.model.LibraryPage
 import com.edde746.plezy.model.MediaPerson
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.MediaVersion
 import com.edde746.plezy.model.SearchHit
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.sortMediaHubsByLibraryOrder
+import com.edde746.plezy.plex.TEST_SERVER_ID
+import com.edde746.plezy.plex.jsonResponse
+import com.edde746.plezy.plex.testPlexClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -507,6 +512,31 @@ class DataAggregationServiceTest {
         assertEquals(listOf("movie-uhd"), result.items.map { it.id })
     }
 
+    @Test
+    fun getOnDeckFromAllServersMergesCopiesThatMatchOnlyThroughAThird() = runTest {
+        for (order in listOf(listOf("by-tmdb", "by-both", "by-imdb"), listOf("by-tmdb", "by-imdb", "by-both"))) {
+            registerLinkedCopies(order)
+            val result = service.getOnDeckFromAllServers(limit = 10)
+            assertEquals(listOf("by-tmdb"), result.items.map { it.id }, "$order")
+            assertEquals(order.toSet(), result.copies.getValue(result.items.single().globalKey).map { it.id }.toSet(), "$order")
+        }
+    }
+
+    private fun registerLinkedCopies(order: List<String>) {
+        continueWatchingServer(
+            "plex-1",
+            order.mapIndexed { index, id ->
+                item(id, "plex-1", title = "Shared Movie", libraryId = "$index", lastViewedAt = 300L - index)
+            },
+        ) { id ->
+            when (id) {
+                "by-tmdb" -> ExternalIds(tmdb = 777)
+                "by-both" -> ExternalIds(tmdb = 777, imdb = "tt777")
+                else -> ExternalIds(imdb = "tt777")
+            }
+        }
+    }
+
     /** A 1080p and a 4K library holding the same movie (tmdb 777), plus an unrelated movie that stands alone. */
     private fun registerDuplicateMovieLibraries() {
         continueWatchingServer(
@@ -549,6 +579,67 @@ class DataAggregationServiceTest {
 
         assertEquals(listOf("movie-uhd", "movie-alone", "fresh"), merged.items.map { it.id })
         assertEquals(listOf("movie-uhd", "movie-hd"), merged.copies.getValue("plex-1:movie-uhd").map { it.id })
+    }
+
+    @Test
+    fun continueWatchingAsksEachServerForTheIdsOfAllItsDuplicatesAtOnce() = runTest {
+        fun rows(serverId: String) = listOf("Alpha", "Bravo", "Charlie").mapIndexed { index, title ->
+            item("$serverId-$index", serverId, title = title, lastViewedAt = (if (serverId == "plex-1") 200L else 100L) - index)
+        }
+        val clients = listOf("plex-1", "plex-2").associateWith { serverId ->
+            continueWatchingServer(serverId, rows(serverId)) { id -> ExternalIds(tmdb = id.substringAfterLast('-').toInt() + 1) }
+        }
+
+        val result = service.getOnDeckFromAllServers(limit = 10)
+
+        assertEquals(listOf("plex-1-0", "plex-1-1", "plex-1-2"), result.items.map { it.id })
+        for ((serverId, client) in clients) {
+            assertEquals(listOf("fetchExternalIds:$serverId-0,$serverId-1,$serverId-2"), client.calls.filter { it.startsWith("fetchExternalIds") })
+        }
+    }
+
+    @Test
+    fun aServerClosedWhileItsIdsAreReadLeavesContinueWatchingToTheOthers() = runTest {
+        val plex = testPlexClient({ awaitCancellation() }, scope = backgroundScope)
+        servers.register(plex)
+        continueWatchingServer("jellyfin-1", emptyList()) { ExternalIds(tmdb = 1) }
+        val rows = listOf(
+            item("m1", TEST_SERVER_ID, title = "Alpha", lastViewedAt = 400),
+            item("a", "jellyfin-1", title = "Alpha", lastViewedAt = 200),
+        )
+
+        val merged = async { service.mergeContinueWatching(emptyList(), rows, existingCopies = emptyMap(), freshCopies = emptyMap()) }
+        runCurrent()
+        plex.close()
+
+        assertEquals(listOf("m1", "a"), merged.await().items.map { it.id }, "the closed server's rows show unmerged")
+    }
+
+    @Test
+    fun continueWatchingRefreshedAgainAsksThePlexServerNothingMore() = runTest {
+        val metadataReads = mutableListOf<String>()
+        val plex = testPlexClient({ request ->
+            metadataReads += request.url.encodedPath
+            jsonResponse(
+                """{"MediaContainer":{"Metadata":[
+                  {"ratingKey":"m1","type":"movie","title":"Alpha","Guid":[{"id":"tmdb://1"}]},
+                  {"ratingKey":"m2","type":"movie","title":"Bravo","Guid":[{"id":"tmdb://2"}]}]}}""",
+            )
+        }, scope = backgroundScope)
+        servers.register(plex)
+        continueWatchingServer("jellyfin-1", emptyList()) { id -> ExternalIds(tmdb = if (id == "a") 1 else 2) }
+        val rows = listOf(
+            item("m1", TEST_SERVER_ID, title = "Alpha", lastViewedAt = 400),
+            item("m2", TEST_SERVER_ID, title = "Bravo", lastViewedAt = 300),
+            item("a", "jellyfin-1", title = "Alpha", lastViewedAt = 200),
+            item("b", "jellyfin-1", title = "Bravo", lastViewedAt = 100),
+        )
+
+        repeat(2) { refresh ->
+            val merged = service.mergeContinueWatching(emptyList(), rows, existingCopies = emptyMap(), freshCopies = emptyMap())
+            assertEquals(listOf("m1", "m2"), merged.items.map { it.id }, "refresh $refresh")
+        }
+        assertEquals(listOf("/library/metadata/m1,m2"), metadataReads)
     }
 
     @Test
@@ -924,6 +1015,87 @@ class DataAggregationServiceTest {
         assertEquals(ids("failed"), result.failedServerIds)
         assertEquals(ids("cancelled"), result.cancelledServerIds)
         assertEquals(ids("clientless"), result.unqueriedServerIds)
+    }
+
+    /** A server that can't look a title up by its ids alone but reads its library for them, in [takes]. */
+    private fun reading(id: String, takes: Duration, found: Boolean = true) = FakeMediaBackend(id, BackendKind.JELLYFIN).apply {
+        byExternalIds = { _, _, _, _, _, _ -> null }
+        byExternalIdsAlone = {
+            delay(takes)
+            if (found) listOf(item(id, id)) else emptyList()
+        }
+    }
+
+    private suspend fun findAlone(vararg serverIds: String) =
+        service.findByExternalIdsAloneAcrossServers(ExternalIds(tmdb = 42), MediaKind.MOVIE, ids(*serverIds), plexGuid = "plex://movie/a")
+
+    @Test
+    fun `a title known by its ids alone is found on every server that answers soon after the first`() = runTest {
+        servers.register(FakeMediaBackend("plex").apply { byExternalIds = { _, _, _, _, guid, _ -> listOfNotNull(guid?.let { item("plex", "plex") }) } })
+        servers.register(reading("quick", 900.milliseconds))
+        servers.register(reading("slow", 60.seconds))
+
+        val result = findAlone("plex", "quick", "slow")
+
+        assertEquals(setOf("plex", "quick"), result.items.map { it.id }.toSet())
+        assertEquals(1.seconds.inWholeMilliseconds, testScheduler.currentTime, "the slow server holds nothing up")
+        assertEquals(ids("slow"), result.unqueriedServerIds)
+    }
+
+    @Test
+    fun `a server that stalls on the ids themselves does not hold up a title another has read`() = runTest {
+        servers.register(FakeMediaBackend("plex").apply { byExternalIds = { _, _, _, _, _, _ -> awaitCancellation() } })
+        servers.register(reading("quick", 500.milliseconds))
+
+        val result = findAlone("plex", "quick")
+
+        assertEquals(listOf("quick"), result.items.map { it.id })
+        assertEquals(1500, testScheduler.currentTime)
+        assertEquals(ids("plex"), result.unqueriedServerIds)
+    }
+
+    @Test
+    fun `a title known by its ids alone is waited for while no server has it`() = runTest {
+        servers.register(FakeMediaBackend("plex").apply { byExternalIds = { _, _, _, _, _, _ -> emptyList() } })
+        servers.register(reading("without", 1.seconds, found = false))
+        servers.register(reading("slow", 6.seconds))
+
+        val result = findAlone("plex", "without", "slow")
+
+        assertEquals(listOf("slow"), result.items.map { it.id })
+        assertEquals(ids("plex", "without", "slow"), result.succeededServerIds)
+    }
+
+    @Test
+    fun `a lookup by ids alone ends with its caller`() = runTest {
+        var ended = false
+        servers.register(reading("slow", 1.seconds).apply { byExternalIdsAlone = { try { awaitCancellation() } finally { ended = true } } })
+        val lookup = launch { findAlone("slow") }
+        runCurrent()
+        lookup.cancel()
+        runCurrent()
+        assertTrue(ended)
+    }
+
+    @Test
+    fun `playlists are found by their whole title on every page of every server of any type`() = runTest {
+        fun titled(server: String, vararg titles: String) = FakeMediaBackend(server).apply {
+            val all = titles.map { MediaPlaylist(it, BackendKind.PLEX, it, "video", serverId = server) }
+            playlistsPage = { type, start, size ->
+                assertEquals("", type)
+                LibraryPage(all.drop(start).take(size), all.size, start)
+            }
+        }
+        servers.register(titled("a", *Array(200) { "List $it" }, "movie NIGHT", "Movie Night 2"))
+        servers.register(titled("b", "The Movie Night"))
+        servers.register(FakeMediaBackend("failing").apply { playlistsPage = { _, _, _ -> throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "no") } })
+        servers.register(FakeMediaBackend("stalled").apply { playlistsPage = { _, _, _ -> awaitCancellation() } })
+
+        val result = service.findPlaylists("Movie Night", ids("a", "b", "failing", "stalled", "offline"))
+
+        assertEquals(listOf("movie NIGHT"), result.playlists.map { it.id })
+        assertEquals(ids("failing", "stalled", "offline"), result.unansweredServerIds)
+        assertTrue(service.findPlaylists("Movie Night", ids("b")).playlists.isEmpty())
     }
 
     @Test

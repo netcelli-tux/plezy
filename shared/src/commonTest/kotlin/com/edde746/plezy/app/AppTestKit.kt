@@ -1,5 +1,6 @@
 package com.edde746.plezy.app
 
+import com.edde746.plezy.cast.CastDiscovery
 import com.edde746.plezy.data.LocalData
 import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.data.inMemoryDatabase
@@ -38,7 +39,9 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import com.edde746.plezy.crash.FailureBoundary
 import kotlinx.coroutines.Job
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.io.files.SystemTemporaryDirectory
@@ -50,7 +53,9 @@ import kotlin.time.Clock
  * players.
  * [opensUrls] false is a device where nothing opens a link (an Apple TV): [opened] still records what was asked. With
  * [homeScreen], the device is a TV with a home screen. [formFactor]: a desktop unless a test says otherwise. With
- * [car], the device is a car (Android Automotive) whose car service that is.
+ * [car], the device is a car (Android Automotive) whose car service that is. With [castDiscovery], casting finds and
+ * announces receivers on it; [reclaimsSocketsInBackground] makes it an iPhone or Apple TV in that respect. With
+ * [hdrSubtitleBrightness], its playbacks dim subtitles over HDR video.
  */
 internal class FakeAppPlatform(
     override val externalPlayers: ExternalPlayerLauncher? = null,
@@ -60,6 +65,9 @@ internal class FakeAppPlatform(
     override val appleTv: Boolean = false,
     private val car: CarRestrictionsSource? = null,
     private val exitRestore: CompletableDeferred<Unit>? = null,
+    override val castDiscovery: CastDiscovery? = null,
+    override val reclaimsSocketsInBackground: Boolean = false,
+    private val hdrSubtitleBrightness: Boolean = false,
 ) : AppPlatform {
     override val musicSystem: MusicSystem get() = car?.let(::FakeMusicSystem) ?: super.musicSystem
 
@@ -92,7 +100,7 @@ internal class FakeAppPlatform(
         windowFullscreen = fullscreen
     }
 
-    override fun openUrl(url: String): Boolean {
+    override suspend fun openUrl(url: String): Boolean {
         opened += url
         return opensUrls
     }
@@ -102,7 +110,7 @@ internal class FakeAppPlatform(
     }
 
     override fun deviceFeatures() =
-        DeviceFeatures(hardwareDecoding = true, hdr = false, matchFrameRate = false, audioPassthrough = false)
+        DeviceFeatures(hdr = false, audioPassthrough = false, hdrSubtitleBrightness = hdrSubtitleBrightness)
 
     /** The tests' app bundles no resources. */
     override fun bundledTexts(folder: String): List<BundledText> = emptyList()
@@ -134,6 +142,7 @@ internal class FakePlatformPlayback(
     var attached: PlayerStore? = null
         private set
     val awake = mutableListOf<Boolean>()
+    val subtitleBrightness = mutableListOf<Int>()
 
     override val engine: PlayerEngine = object : PlayerEngine by scripted {
         override fun release() {
@@ -144,10 +153,17 @@ internal class FakePlatformPlayback(
 
     override val hardwareDecoder = HardwareDecoder.WINDOWS
 
+    /** Where the OS's media controls send what is asked of them; null while hidden. */
+    var systemControls: MediaCommandHandler? = null
+        private set
+
     override val mediaControls = object : MediaControlsHost {
-        override fun show(nowPlaying: NowPlaying, commands: MediaCommandHandler) = Unit
+        override fun show(nowPlaying: NowPlaying, commands: MediaCommandHandler) {
+            systemControls = commands
+        }
 
         override fun hide() {
+            systemControls = null
             log += "$number: controls hidden"
         }
     }
@@ -192,6 +208,10 @@ internal class FakePlatformPlayback(
         this.awake += awake
     }
 
+    override fun setHdrSubtitleBrightness(percent: Int) {
+        subtitleBrightness += percent
+    }
+
     override fun release() {
         log += "$number: platform released"
     }
@@ -201,7 +221,7 @@ internal class FakePlatformPlayback(
  * An [AppGraph] on the test's scheduler: [data] (by default an in-memory database of its own), [http] (by default a
  * client every request of which gets a 404), [clock] (by default the system's), [secrets] (by default in memory),
  * [earlierRelease] (by default none), [filesDirectory] (by default the system's temporary directory), and a scope that
- * ends with the test.
+ * ends with the test; with [survives] its failures are reported and the app runs on, as in the product.
  */
 internal fun TestScope.testGraph(
     data: LocalData = testData(),
@@ -210,6 +230,8 @@ internal fun TestScope.testGraph(
     secrets: SecretStore = MemorySecretStore(),
     earlierRelease: EarlierReleaseLocations? = null,
     filesDirectory: String = SystemTemporaryDirectory.toString(),
+    downloadTempDirectory: String? = null,
+    survives: Boolean = false,
 ): AppGraph {
     return AppGraph(
         data = data,
@@ -217,12 +239,15 @@ internal fun TestScope.testGraph(
         flavor = BuildFlavor.SIDELOADED,
         appVersion = "test",
         http = http,
-        scope = CoroutineScope(backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job])),
+        scope = CoroutineScope(
+            backgroundScope.coroutineContext + Job(backgroundScope.coroutineContext[Job]) + (if (survives) FailureBoundary(crash = false) else EmptyCoroutineContext),
+        ),
         clock = clock,
         filesDirectory = filesDirectory,
         requestDispatcher = StandardTestDispatcher(testScheduler),
         timeSource = testScheduler.timeSource,
         earlierRelease = earlierRelease,
+        downloadTempDirectory = downloadTempDirectory,
     )
 }
 

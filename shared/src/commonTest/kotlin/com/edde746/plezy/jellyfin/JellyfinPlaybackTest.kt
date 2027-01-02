@@ -56,7 +56,7 @@ internal class PlaybackFixture(
         server.connection(dialect).copy(accessToken = accessToken, baseUrl = baseUrl),
         server.http,
         JellyfinDeviceIdentity("Plezy Linux", "Test Box", "1.2.3", "dev-1"),
-        codecs,
+        { codecs },
         server.store,
     )
     val cached = mutableMapOf<String, MediaItem>()
@@ -204,6 +204,17 @@ class JellyfinPlaybackTest {
         val hevcOnly = profileFor(hevc = true, av1 = false)
         assertEquals("hevc,h264", hevcOnly.firstCodecs("TranscodingProfiles"))
         assertEquals("hevc,h264,h265,vp8,vp9,mpeg4,mpeg2video,mpeg1video,vc1,wmv3,msmpeg4v3,theora", hevcOnly.firstCodecs("DirectPlayProfiles"))
+    }
+
+    @Test fun aRefusedVc1IsNotAdvertisedForDirectPlay() = runTest {
+        for (dialect in MediaBrowserDialect.entries) {
+            val f = PlaybackFixture(dialect, codecs = VideoCodecSupport(refused = listOf("vc1")))
+            f.server.handler = { ok("""{"MediaSources":[]}""") }
+            f.playback.getPlaybackInfo("item-1")
+            val body = f.server.requests.single().json()
+            assertEquals("hevc,h264,h265,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,wmv3,msmpeg4v3,theora", body.firstCodecs("DirectPlayProfiles"))
+            assertFalse("vc1" in body.firstCodecs("TranscodingProfiles"))
+        }
     }
 
     @Test fun embyNeverLeadsTheTranscodeListWithAv1() = runTest {
@@ -580,7 +591,7 @@ class JellyfinPlaybackTest {
         assertEquals(mapOf("Static" to "true", "ApiKey" to "tok-abc", "DeviceId" to "dev-1", "Container" to "mkv", "MediaSourceId" to "src-1"), params(url))
     }
 
-    @Test fun originalPlaybackPlaysTheTranscodeWhenTheServerLimitsTheBitrate() = runTest {
+    @Test fun originalPlaybackPlaysTheStaticStreamWhenTheServerLimitsTheBitrate() = runTest {
         val f = PlaybackFixture()
         f.movie {
             ok(
@@ -589,10 +600,42 @@ class JellyfinPlaybackTest {
             )
         }
         val result = f.initialize()
+        assertFalse(result.isTranscoding)
+        assertEquals("DirectPlay", result.playMethod)
+        assertEquals("s1", result.playSessionId)
+        val url = result.videoUrl!!
+        assertEquals("/Videos/item-1/stream", path(url))
+        assertEquals("true", params(url)["Static"])
+        assertEquals("src-1", params(url)["MediaSourceId"])
+    }
+
+    @Test fun originalPlaybackTranscodesARefusedSourceCodec() = runTest {
+        val f = PlaybackFixture(codecs = VideoCodecSupport(hevc = false, refused = listOf("hevc")))
+        f.movie(sources = """[{"Id":"src-1","Container":"mkv","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]""") {
+            ok(
+                """{"PlaySessionId":"s1","MediaSources":[{"Id":"src-1","SupportsDirectPlay":false,"SupportsDirectStream":false,
+                  "TranscodingUrl":"/Videos/item-1/master.m3u8?MediaSourceId=src-1&PlaySessionId=s1&TranscodeReasons=VideoCodecNotSupported",
+                  "MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]}""",
+            )
+        }
+        val result = f.initialize()
         assertTrue(result.isTranscoding)
         assertEquals("Transcode", result.playMethod)
-        assertEquals("s1", result.playSessionId)
         assertEquals("/Videos/item-1/master.m3u8", path(result.videoUrl!!))
+    }
+
+    @Test fun originalPlaybackPlaysTheStaticStreamOfACodecNotRefused() = runTest {
+        val f = PlaybackFixture(codecs = VideoCodecSupport(av1 = false, refused = listOf("av1")))
+        f.movie(sources = """[{"Id":"src-1","Container":"mkv","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]""") {
+            ok(
+                """{"MediaSources":[{"Id":"src-1","SupportsDirectPlay":true,
+                  "TranscodingUrl":"/Videos/item-1/master.m3u8?MediaSourceId=src-1",
+                  "MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]}""",
+            )
+        }
+        val result = f.initialize()
+        assertFalse(result.isTranscoding)
+        assertEquals("/Videos/item-1/stream", path(result.videoUrl!!))
     }
 
     @Test fun originalPlaybackDirectPlaysWhatTheServerRefusesForAnotherReason() = runTest {
@@ -1012,6 +1055,13 @@ class JellyfinPlaybackTest {
         val f = PlaybackFixture()
         f.server.handler = { FakeResponse(500) }
         assertEquals(500, assertFailsWith<MediaServerHttpException> { f.playback.reportPlaybackStarted("item-1", Duration.ZERO) }.statusCode)
+    }
+
+    @Test fun aStartWhilePausedSaysSo() = runTest {
+        val f = PlaybackFixture()
+        f.server.handler = { FakeResponse(204, "") }
+        f.playback.reportPlaybackStarted("item-1", Duration.ZERO, isPaused = true)
+        assertEquals("true", f.server.requests.single().json()["IsPaused"]!!.jsonPrimitive.content)
     }
 
     private suspend fun replayTriple(f: PlaybackFixture, playSessionId: String? = null): List<JsonObject> {

@@ -6,6 +6,7 @@ import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.PlaybackSessionTerminatedException
 import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.request.HttpRequestData
 import kotlinx.coroutines.awaitCancellation
@@ -109,6 +110,15 @@ class PlexClientHttpContractTest {
     }
 
     @Test
+    fun `a lookup that wants the server only fails when it does not answer`() = runTest {
+        seedItem("live-only")
+        val client = testPlexClient({ throw ConnectTimeoutException("item lookup timed out") }, store)
+
+        assertFailsWith<MediaServerHttpException> { client.fetchItem("live-only", cached = false) }
+        client.close()
+    }
+
+    @Test
     fun `a transient timeout without a cache row propagates`() = forEachLookup { onDeck ->
         val client = testPlexClient({ throw ConnectTimeoutException("item lookup timed out") }, store)
 
@@ -132,26 +142,7 @@ class PlexClientHttpContractTest {
     }
 
     @Test
-    fun `offline lookups use the profile scoped cache without HTTP`() = forEachLookup { onDeck ->
-        val id = "item-$onDeck-offline"
-        seedItem(id)
-        var requests = 0
-        val client = testPlexClient({
-            requests++
-            jsonResponse("""{"mustNotReachNetwork":true}""", 500)
-        }, store)
-        client.isOfflineMode = true
-
-        val result = lookup(client, id, onDeck)
-
-        assertEquals("Cached item", result.item?.title)
-        assertNull(result.onDeckEpisode)
-        assertEquals(0, requests)
-        client.close()
-    }
-
-    @Test
-    fun `the item request asks for chapters markers files and streams plus on deck when wanted`() = runTest {
+    fun `the item request asks for chapters markers streams and guids plus on deck when wanted but leaves the files unchecked`() = runTest {
         val queries = mutableListOf<Map<String, String>>()
         val client = testPlexClient({ request ->
             queries += request.url.parameters.entries().associate { it.key to it.value.single() }
@@ -170,9 +161,79 @@ class PlexClientHttpContractTest {
         assertEquals("1", queries[0]["includeOnDeck"])
         assertNull(queries[1]["includeOnDeck"])
         for (query in queries) {
-            for (key in listOf("includeChapters", "includeMarkers", "checkFiles", "includeStreams")) assertEquals("1", query[key])
+            for (key in listOf("includeChapters", "includeMarkers", "includeStreams", "includeGuids")) assertEquals("1", query[key])
+            assertNull(query["checkFiles"])
+            assertNull(query["asyncRefreshLocalMediaAgent"])
+            assertNull(query["asyncRefreshAnalysis"])
         }
         assertNotNull(store.get(scope, "/library/metadata/5"))
+        client.close()
+    }
+
+    private val analysedMovie =
+        """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie","duration":420000,
+        |"Media":[{"id":1,"duration":420000,"videoCodec":"h264","Part":[{"id":1,"key":"/library/parts/1/file.mkv","duration":420000,
+        |"Stream":[{"streamType":1,"id":10,"codec":"h264"}]}]}]}]}}""".trimMargin()
+
+    @Test
+    fun `the detail page read lets the server refresh and analyse the item after answering`() = runTest {
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            queries += request.url.parameters.entries().associate { it.key to it.value.single() }
+            jsonResponse(analysedMovie)
+        }, store)
+
+        val page = client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(420_000L, page.item?.durationMs)
+        assertEquals("1", queries.single()["asyncRefreshLocalMediaAgent"])
+        assertEquals("1", queries.single()["asyncRefreshAnalysis"])
+        client.close()
+    }
+
+    @Test
+    fun `a detail page read answered before the file is analysed reads it again waiting and caches only the whole row`() = runTest {
+        val unanalysed = """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie",
+            |"Media":[{"id":1,"Part":[{"id":1,"key":"/library/parts/1/file.mkv"}]}]}]}}""".trimMargin()
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            val query = request.url.parameters.entries().associate { it.key to it.value.single() }
+            queries += query
+            jsonResponse(if ("asyncRefreshAnalysis" in query) unanalysed else analysedMovie)
+        }, store)
+
+        val page = client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(listOf("1", null), queries.map { it["asyncRefreshAnalysis"] })
+        assertEquals(listOf<String?>("1", "1"), queries.map { it["asyncRefreshLocalMediaAgent"] })
+        assertEquals(420_000L, page.item?.durationMs)
+        assertEquals("h264", page.item?.mediaVersions?.single()?.videoCodec)
+        val cached = store.get(scope, "/library/metadata/6")?.get("MediaContainer")?.jsonObject?.get("Metadata")?.jsonArray?.single()?.jsonObject
+        assertEquals("420000", cached?.get("duration")?.jsonPrimitive?.content)
+        client.close()
+    }
+
+    @Test
+    fun `a detail page read whose second part stays unanalysed waits for the plain read and caches that row`() = runTest {
+        fun movie(secondPart: String) = """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie","duration":420000,
+            |"Media":[{"id":1,"duration":420000,"videoCodec":"h264","Part":[
+            |{"id":1,"key":"/library/parts/1/file.mkv","duration":210000,"Stream":[{"streamType":1,"id":10,"codec":"h264"}]},
+            |{"id":2,"key":"/library/parts/2/file.mkv"$secondPart}]}]}]}}""".trimMargin()
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            val query = request.url.parameters.entries().associate { it.key to it.value.single() }
+            queries += query
+            val whole = ""","duration":210000,"Stream":[{"streamType":1,"id":20,"codec":"h264"}]"""
+            jsonResponse(movie(if ("asyncRefreshLocalMediaAgent" in query) "" else whole))
+        }, store)
+
+        client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(listOf("1" to "1", "1" to null, null to null), queries.map { it["asyncRefreshLocalMediaAgent"] to it["asyncRefreshAnalysis"] })
+        val cached = store.get(scope, "/library/metadata/6")?.get("MediaContainer")?.jsonObject?.get("Metadata")?.jsonArray?.single()?.jsonObject
+        val part = cached?.get("Media")?.jsonArray?.single()?.jsonObject?.get("Part")?.jsonArray?.last()?.jsonObject
+        assertEquals("210000", part?.get("duration")?.jsonPrimitive?.content)
+        assertEquals("20", part?.get("Stream")?.jsonArray?.single()?.jsonObject?.get("id")?.jsonPrimitive?.content)
         client.close()
     }
 
@@ -268,7 +329,7 @@ class PlexClientHttpContractTest {
             prioritizedEndpoints = listOf("https://plex.example.com", "https://plex-fallback.example.com"),
         )
 
-        assertEquals(TEST_SERVER_ID, client.getMachineIdentifier())
+        assertEquals(200, client.getWithFailover("/").statusCode)
         assertEquals(
             listOf("application:plex.example.com", "probe:plex.example.com", "probe:plex-fallback.example.com", "application:plex-fallback.example.com"),
             events,
@@ -295,7 +356,7 @@ class PlexClientHttpContractTest {
             baseUrl = "https://plex.example.com",
             prioritizedEndpoints = listOf("https://plex.example.com", "https://plex-fallback.example.com"),
         )
-        val onFallback = launch { client.getMachineIdentifier() }
+        val onFallback = launch { client.getWithFailover("/") }
         runCurrent()
         assertEquals("plex-fallback.example.com", asked.last())
 
@@ -303,7 +364,7 @@ class PlexClientHttpContractTest {
         primaryUp = true
 
         assertEquals("https://plex.example.com", client.config.baseUrl)
-        assertEquals(TEST_SERVER_ID, client.getMachineIdentifier())
+        assertEquals(200, client.getWithFailover("/").statusCode)
         assertEquals("plex.example.com", asked.last())
         client.close()
     }
@@ -322,12 +383,14 @@ class PlexClientHttpContractTest {
         val queued = "https://plex.example.com/library/parts/7/1700000000/file.mkv?download=1"
         assertEquals("$queued&X-Plex-Token=$TEST_TOKEN", client.authorizeDownloadUrl(queued))
 
-        client.getMachineIdentifier()
+        client.getWithFailover("/")
 
         assertEquals(
             "https://plex-fallback.example.com/library/parts/7/1700000000/file.mkv?download=1&X-Plex-Token=$TEST_TOKEN",
             client.authorizeDownloadUrl(queued),
         )
+        val elsewhere = "https://plex.example.net/library/parts/7/1700000000/file.mkv?download=1"
+        assertEquals(elsewhere, client.authorizeDownloadUrl(elsewhere))
         client.close()
     }
 
@@ -355,7 +418,7 @@ class PlexClientHttpContractTest {
             events = clientEvents,
         )
 
-        assertEquals(TEST_SERVER_ID, client.getMachineIdentifier())
+        assertEquals(200, client.getWithFailover("/").statusCode)
         assertEquals(
             listOf(
                 "application:plex.example.com",
@@ -392,7 +455,7 @@ class PlexClientHttpContractTest {
             events = clientEvents,
         )
 
-        assertNull(client.getMachineIdentifier())
+        assertFailsWith<MediaServerHttpException> { client.getWithFailover("/") }
         assertEquals(listOf("application:plex.example.com", "probe:plex.example.com", "probe:unreachable.example.com"), events)
         assertEquals(1, clientEvents.exhausted)
         assertEquals("https://plex.example.com", client.config.baseUrl)
@@ -404,7 +467,7 @@ class PlexClientHttpContractTest {
         val clientEvents = RecordingPlexClientEvents()
         val client = testPlexClient({ jsonResponse("""{"errors":[{"code":1001,"message":"User could not be authenticated"}]}""", status = 401) }, store, events = clientEvents)
 
-        assertNull(client.getMachineIdentifier())
+        assertFailsWith<MediaServerHttpException> { client.getWithFailover("/") }
         assertEquals(1, clientEvents.refused)
         assertEquals(0, clientEvents.exhausted)
         client.close()
@@ -457,6 +520,9 @@ class PlexClientHttpContractTest {
         val unreachable = testPlexClient({ throw ConnectTimeoutException("down") }, store)
         assertEquals(HealthStatus.OFFLINE, unreachable.checkHealth())
         unreachable.close()
+        val portal = testPlexClient({ respond("<html>Sign in to this network</html>") }, store)
+        assertEquals(HealthStatus.OFFLINE, portal.checkHealth())
+        portal.close()
     }
 
     // Timeline termination.

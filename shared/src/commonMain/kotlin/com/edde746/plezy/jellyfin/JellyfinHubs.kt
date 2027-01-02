@@ -74,11 +74,11 @@ internal class JellyfinHubs(
             if (library == null) items else items.map { it.copy(libraryId = library.id, libraryTitle = library.title) }
 
         if (!core.dialect.resumeReturnsOnlyStartedItems) {
-            val split = splitEmbyResumeRows(fetchItemsArray(core.paths.resumeItems, embyResumeWindowQuery(parentId), CONTINUE_WATCHING))
+            val split = splitEmbyResumeRows(fetchResumeRow(embyResumeWindowQuery(parentId)))
             return ShelfRows(stamped(core.mapItems(split.resume)), stamped(core.mapItems(stampEmbyNextUpRows(split.nextUp, parentId))))
         }
         return coroutineScope {
-            val resume = async { fetchItemsArray(core.paths.resumeItems, resumeItemsQuery(limit = count, parentId = parentId), CONTINUE_WATCHING) }
+            val resume = async { fetchResumeRow(resumeItemsQuery(limit = count, parentId = parentId)) }
             val nextUp = async { safeFetchItemsArray("/Shows/NextUp", nextUpQuery(limit = count, parentId = parentId), CONTINUE_WATCHING) }
             // Next Up rows carry no series play date; date them before the recency merge.
             ShelfRows(stamped(core.mapItems(resume.await())), stamped(attachSeriesLastPlayed(core.mapItems(nextUp.await()))))
@@ -237,15 +237,6 @@ internal class JellyfinHubs(
             hub("recentlyplayed", T.discover.recentlyPlayedIn(libraryName), "track", recentlyPlayed.await()),
             hub("mostplayed", T.discover.mostPlayedIn(libraryName), "track", mostPlayed.await()),
         ).filter { it.items.isNotEmpty() }
-    }
-
-    /** [fetchMoreHubItemsPage]'s first page; a failure reads as empty, a cancellation propagates. */
-    suspend fun fetchMoreHubItems(hubId: String, limit: Int? = null): List<MediaItem> = try {
-        fetchMoreHubItemsPage(hubId, start = 0, size = limit ?: DEFAULT_SEE_ALL_PAGE).items
-    } catch (e: Exception) {
-        if (e.isDisruption()) throw e
-        Log.w(TAG, e) { "hub items for $hubId failed (treating as empty)" }
-        emptyList()
     }
 
     /** A hub's see-all page, by the id's suffix; `library.{id}.{suffix}` scopes to that library. Unknown ids are empty. */
@@ -542,8 +533,20 @@ internal class JellyfinHubs(
             }
         }
 
-    private suspend fun fetchItemsArray(path: String, query: List<Pair<String, String?>>, policy: HubPolicy? = null): List<JsonObject> =
-        core.itemsArray(getItems(path, query, policy, timeoutMillis = null, allowEndpointFailover = true).throwIfError().data)
+    private suspend fun fetchItemsArray(path: String, query: List<Pair<String, String?>>): List<JsonObject> =
+        core.itemsArray(core.get(path, query).throwIfError().data)
+
+    /**
+     * Continue Watching's resume half; its failure is the shelf's. A music server with a Jellyfin API may leave the
+     * route out (404 or 501): with music libraries alone it has nothing to resume.
+     */
+    private suspend fun fetchResumeRow(query: List<Pair<String, String?>>): List<JsonObject> {
+        val response = getItems(core.paths.resumeItems, query, CONTINUE_WATCHING, timeoutMillis = null, allowEndpointFailover = true)
+        if ((response.status == 404 || response.status == 501) && hasOnlyMusic()) return emptyList()
+        return core.itemsArray(response.throwIfError().data)
+    }
+
+    private suspend fun hasOnlyMusic(): Boolean = fetchLibraries().let { all -> all.isNotEmpty() && all.all { it.kind == MediaKind.ARTIST } }
 
     /**
      * One row's items, a failure read as empty (recorded in [diagnostics]) so one broken endpoint doesn't sink the

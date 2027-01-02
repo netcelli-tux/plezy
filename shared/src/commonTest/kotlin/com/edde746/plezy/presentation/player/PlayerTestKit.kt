@@ -1,6 +1,7 @@
 package com.edde746.plezy.presentation.player
 
 import com.edde746.plezy.backend.TranscodeQualityPreset
+import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.data.settings.DolbyVisionConversion
 import com.edde746.plezy.input.InputEvent
 import com.edde746.plezy.input.InputKey
@@ -40,8 +41,11 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -53,8 +57,6 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.floor
 import kotlin.time.Duration
-import kotlin.time.Clock
-import kotlin.time.Instant
 import kotlin.time.TimeSource
 import dev.edde746.mpv.engine.DolbyVisionConversion as EngineDolbyVisionConversion
 
@@ -80,6 +82,7 @@ class FakeEngine(private val state: MutableStateFlow<EngineState>) : PlayerEngin
     val layouts = mutableListOf<VideoLayout>()
     val normalizations = mutableListOf<Boolean>()
     val channels = mutableListOf<AudioChannels>()
+    val downmixes = mutableListOf<Downmix>()
     val audioDevices = mutableListOf<String>()
     val statsWanted = mutableListOf<Boolean>()
     val shaders = mutableListOf<List<String>>()
@@ -168,6 +171,7 @@ class FakeEngine(private val state: MutableStateFlow<EngineState>) : PlayerEngin
 
     override fun setAudioChannels(channels: AudioChannels, downmix: Downmix) {
         this.channels += channels
+        downmixes += downmix
     }
 
     override fun setShaders(paths: List<String>) {
@@ -217,7 +221,6 @@ class FakeSession(title: String = "Big Buck Bunny") : PlayerSession {
     val trackPicks = mutableListOf<Pair<TrackKind, Long?>>()
     val secondSubtitlePicks = mutableListOf<Long?>()
     val autoPlayNext = mutableListOf<Boolean>()
-    val addedSubtitles = mutableListOf<String>()
 
     /** The live seeks asked for ([seekLive]): seconds behind the live edge. */
     val liveSeeks = mutableListOf<Double>()
@@ -244,10 +247,6 @@ class FakeSession(title: String = "Big Buck Bunny") : PlayerSession {
 
     override fun onSecondSubtitleSelected(id: Long?) {
         secondSubtitlePicks += id
-    }
-
-    override fun addSubtitle(url: String) {
-        addedSubtitles += url
     }
 
     override fun setAutoPlayNext(enabled: Boolean) {
@@ -315,12 +314,16 @@ class FakeSession(title: String = "Big Buck Bunny") : PlayerSession {
         return hits
     }
 
+    /** What happens to the playback during a download: it may load the item anew with the subtitle. */
+    var downloads: suspend () -> Unit = {}
+
     /** Thrown by the next searches, or downloads, while set. */
     var searchFailure: Exception? = null
     var downloadFailure: Exception? = null
 
     override suspend fun downloadSubtitle(key: String): SubtitleDownloadOutcome {
         actions += "download $key"
+        downloads()
         downloadFailure?.let { throw it }
         searchResults?.let { check(key in it) { "no search result $key" } }
         if (holdDownloads && downloadsRunToTheirEnd) return withContext(NonCancellable) { CompletableDeferred<SubtitleDownloadOutcome>().also { heldDownloads += it }.await() }
@@ -379,6 +382,11 @@ class FakeSession(title: String = "Big Buck Bunny") : PlayerSession {
     var finishes = false
 
     override fun finishesIfClosed(): Boolean = finishes
+
+    /** What [opensPlaying] answers: a file is opening and plays by itself. */
+    var opens = false
+
+    override fun opensPlaying(): Boolean = opens
 }
 
 /**
@@ -497,6 +505,10 @@ class FakePreferences(stored: PlayerChoices, picture: PictureChoices) : PlayerPr
         choices.update { it.copy(audioChannels = channels) }
     }
 
+    override fun setCenterBoost(db: Int) {
+        choices.update { it.copy(downmix = it.downmix.copy(centerBoostDb = db)) }
+    }
+
     override fun setShowPlaybackInfo(enabled: Boolean) {
         choices.update { it.copy(showPlaybackInfo = enabled) }
     }
@@ -537,6 +549,26 @@ class FakePreferences(stored: PlayerChoices, picture: PictureChoices) : PlayerPr
 
     override fun setAudioOutputDevice(name: String) {
         choices.update { it.copy(audioOutputDevice = name) }
+    }
+}
+
+/**
+ * [stored] as a slow device reads it: the choices and the picture options come once [choicesRead] and [pictureRead]
+ * complete, the picture options as they were stored when the read began.
+ */
+class SlowPreferences(private val stored: FakePreferences) : PlayerPreferences by stored {
+    val choicesRead = CompletableDeferred<Unit>()
+    val pictureRead = CompletableDeferred<Unit>()
+
+    override val choices: Flow<PlayerChoices> = flow {
+        choicesRead.await()
+        emitAll(stored.choices)
+    }
+
+    override suspend fun picture(item: MediaItem?): PictureChoices {
+        val read = stored.picture(item)
+        pictureRead.await()
+        return read
     }
 }
 
@@ -597,11 +629,6 @@ class FakeHost : PlayerHost {
     }
 }
 
-/** A wall clock that stands at [nowMillis] until a test moves it. */
-class FakeClock(var nowMillis: Long) : Clock {
-    override fun now(): Instant = Instant.fromEpochMilliseconds(nowMillis)
-}
-
 /**
  * A store on the test's virtual clock, with fakes around it; the device had [stored] as its player choices. The store
  * measures time with [timeSource], the virtual clock's unless the test gives its own. Every action runs what it
@@ -624,13 +651,16 @@ class PlayerHarness(
     picture: PictureChoices = PictureChoices(),
     /** The window is fullscreen as the player opens (Start in fullscreen, F11 at a screen). */
     fullscreen: Boolean = false,
+    /** The stored choices and picture options come only as the test reads them ([slow]). */
+    slowPreferences: Boolean = false,
 ) {
     val session = FakeSession()
     val engine = FakeEngine(session.engineState)
     val host = FakeHost().also { it.levels = levels }
     val preferences = FakePreferences(stored, picture)
+    val slow = if (slowPreferences) SlowPreferences(preferences) else null
     /** The wall clock: 2026-01-01 20:00:00 UTC until a test moves it. */
-    val clock = FakeClock(1_767_297_600_000L)
+    val clock = TestClock(1_767_297_600_000L)
     val ambient = if (ambientLighting && shaderFiles != null) {
         AmbientLightingController(engine, shaderFiles, preferences::setAmbientLighting, scope.backgroundScope)
     } else {
@@ -642,8 +672,12 @@ class PlayerHarness(
 
     /** The Dolby Vision conversions the playback output took as its input. */
     val dvConversionWrites = mutableListOf<DolbyVisionConversion>()
+
+    /** Which of the engine's speeds ([FakeEngine.speeds], by index) the store announced as a room's correction. */
+    val speedCorrections = mutableListOf<Int>()
     val store = PlayerStore(
-        engine, session, host, preferences, config, scope.backgroundScope, timeSource, shaderFiles, importsShaders, clock, ambient, fullscreen,
+        engine, session, host, slow ?: preferences, config, scope.backgroundScope, timeSource, shaderFiles, importsShaders, clock, ambient, fullscreen,
+        onSpeedCorrection = { speedCorrections += engine.speeds.size },
     ).also { store ->
         store.followOutput(
             MutableStateFlow(false),
@@ -684,6 +718,18 @@ class PlayerHarness(
 
     fun position(seconds: Double) = engineState { it.copy(positionSeconds = seconds) }
 
+    /** The stored choices are read ([SlowPreferences]). */
+    fun choicesRead() {
+        slow!!.choicesRead.complete(Unit)
+        scope.runCurrent()
+    }
+
+    /** The title's picture options are read ([SlowPreferences]). */
+    fun pictureRead() {
+        slow!!.pictureRead.complete(Unit)
+        scope.runCurrent()
+    }
+
     fun dispatch(command: PlayerCommand) {
         store.dispatch(command)
         scope.runCurrent()
@@ -718,10 +764,11 @@ fun playerTest(
     levels: DeviceLevels? = null,
     picture: PictureChoices = PictureChoices(),
     fullscreen: Boolean = false,
+    slowPreferences: Boolean = false,
     body: PlayerHarness.() -> Unit,
 ) = runTest {
     val harness = PlayerHarness(
-        this, config, preferences, timeSource ?: testScheduler.timeSource, shaderFiles, importsShaders, ambientLighting, levels, picture, fullscreen,
+        this, config, preferences, timeSource ?: testScheduler.timeSource, shaderFiles, importsShaders, ambientLighting, levels, picture, fullscreen, slowPreferences,
     )
     runCurrent()
     harness.body()

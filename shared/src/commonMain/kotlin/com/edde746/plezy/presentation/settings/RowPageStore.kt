@@ -140,6 +140,8 @@ internal abstract class RowPageStore(
 
     override fun checkNumber(id: String, text: String): String? = handler(handlers.numberChecks, id)?.invoke(text)
 
+    override fun numberChoices(id: String): List<SettingChoiceOption> = handler(handlers.numberChoices, id)?.invoke().orEmpty()
+
     override fun setSlider(id: String, value: Double) {
         handler(handlers.sliders, id)?.invoke(value)
     }
@@ -195,6 +197,7 @@ internal abstract class RowPageStore(
         val choices = HashMap<String, (String) -> Unit>()
         val numbers = HashMap<String, (String) -> String?>()
         val numberChecks = HashMap<String, (String) -> String?>()
+        val numberChoices = HashMap<String, () -> List<SettingChoiceOption>>()
         val sliders = HashMap<String, (Double) -> Unit>()
         val checklists = HashMap<String, (List<String>) -> Unit>()
         val texts = HashMap<String, (String) -> String?>()
@@ -255,10 +258,10 @@ internal abstract class RowPageStore(
 
         /**
          * A number typed into a dialog for [setting], in the bounds the screens offer for it
-         * ([AppSettings.numericBounds]), shown as [valueLabel] gives it; the field shows [suffix] after it.
+         * ([DeviceSetting.bounds]), shown as [valueLabel] gives it; the field shows [suffix] after it.
          */
         fun number(id: String, setting: DeviceSetting<Int>, title: String, valueLabel: (Int) -> String, suffix: String, icon: SettingIcon?): SettingNumberRow {
-            val bounds = checkNotNull(AppSettings.numericBounds(setting)) { "${setting.key} has no bounds" }
+            val bounds = checkNotNull(setting.bounds) { "${setting.key} has no bounds" }
             val min = bounds.start.toInt()
             val max = bounds.endInclusive.toInt()
             val current = value(setting)
@@ -270,6 +273,9 @@ internal abstract class RowPageStore(
                 }
             }
             handlers.numberChecks[id] = check
+            handlers.numberChoices[id] = {
+                numberChoiceValues(min, max, current).map { SettingChoiceOption(it.toString(), valueLabel(it), selected = it == current) }
+            }
             handlers.numbers[id] = { text ->
                 check(text) ?: run {
                     val typed = text.trim().toInt()
@@ -335,9 +341,9 @@ internal abstract class RowPageStore(
             return SettingOptionRow(id, title, subtitle, selected, removeLabel.takeIf { onRemove != null })
         }
 
-        fun slider(id: String, title: String, value: Double, min: Double, max: Double, steps: Int, valueLabel: String?, startLabel: String?, endLabel: String?, icon: SettingIcon?, onChange: (Double) -> Unit): SettingSliderRow {
+        fun slider(id: String, title: String, value: Double, min: Double, max: Double, steps: Int, valueLabel: String?, startLabel: String?, endLabel: String?, icon: SettingIcon?, caption: String? = null, onChange: (Double) -> Unit): SettingSliderRow {
             handlers.sliders[id] = { onChange(it.coerceIn(min, max)) }
-            return SettingSliderRow(id, title, value, min, max, steps, valueLabel, startLabel, endLabel, icon)
+            return SettingSliderRow(id, title, value, min, max, steps, valueLabel, startLabel, endLabel, icon, caption)
         }
 
         /** Several options checked at once, [valueLabel] naming the checked ones; [onSave] gets the checked ids in option order. */

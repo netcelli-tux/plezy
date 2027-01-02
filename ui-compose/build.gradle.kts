@@ -45,6 +45,8 @@ kotlin {
             api(libs.navigation3.ui)
             // D-pad, remote and keyboard focus (kmp-kit's compose-focus).
             implementation(libs.edde746.compose.focus)
+            // The app in view or not (the player's clock).
+            implementation(libs.jetbrains.lifecycle.runtime.compose)
             // Posters and backgrounds through the app's HttpClient (AppGraph.http).
             implementation(libs.coil.compose)
             implementation(libs.coil.network.ktor3)
@@ -61,6 +63,8 @@ kotlin {
             // The UI tests compose screens through Compose's UI test API, on this host's Skia build.
             implementation(libs.compose.ui.test)
             implementation(compose.desktop.currentOs)
+            // Main on Swing's event thread, the UI test's thread.
+            implementation(libs.kotlinx.coroutines.swing)
             // The artwork loader's tests answer its requests.
             implementation(libs.ktor.client.mock)
         }
@@ -72,8 +76,3 @@ kotlin {
 composeCompiler {
     stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
 }
-
-// The desktop UI tests need AWT's toolkit (the player's hidden pointer is a custom cursor). On Windows, JDK 25 and 27 take
-// a session without an interactive desktop (OpenSSH's, where remote builds run) as headless, which JDK 21 didn't; the
-// toolkit works there all the same.
-tasks.named<Test>("jvmTest") { systemProperty("java.awt.headless", "false") }

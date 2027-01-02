@@ -2,9 +2,7 @@ package com.edde746.plezy.app
 
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.net.MediaServerHttpClient
-import com.edde746.plezy.downloads.BackgroundSettingsTarget
 import com.edde746.plezy.downloads.BackgroundWorkDiagnosticsService
-import com.edde746.plezy.downloads.BackgroundWorkProbe
 import com.edde746.plezy.downloads.DownloadArtworkService
 import com.edde746.plezy.downloads.DownloadManagerService
 import com.edde746.plezy.downloads.DownloadServers
@@ -18,7 +16,9 @@ import com.edde746.plezy.downloads.TaskDownloader
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.parseGlobalKey
+import com.edde746.plezy.data.downloads.DownloadedMediaStatus
 import com.edde746.plezy.playback.session.PlayRequest
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.downloads.BackgroundDownloadWarning
@@ -29,6 +29,7 @@ import com.edde746.plezy.presentation.downloads.DownloadLocationModel
 import com.edde746.plezy.presentation.downloads.DownloadsStore
 import com.edde746.plezy.presentation.downloads.SmartDeletion
 import com.edde746.plezy.presentation.downloads.SyncRulesStore
+import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
@@ -58,7 +59,8 @@ import kotlinx.io.files.SystemFileSystem
  *   offline again;
  * - moving onto Wi-Fi or Ethernet, and offline watch state refreshed from the servers, run auto-removal and the sync
  *   rules; watched marks run the rules covering the item (the controller's own debounce);
- * - the app coming to the foreground retries the downloads waiting for their server ([TaskDownloader.retryUnreachable]);
+ * - servers connecting, and the app coming to the foreground, retry the downloads waiting for their server
+ *   ([TaskDownloader.retryUnreachable]);
  * - the Wi-Fi-only setting applies to every task as it changes; the active profile's switches reach the controller.
  *
  * A logout reaches the controller as the active profile clearing: its owners were detached in the database by the
@@ -74,7 +76,7 @@ class AppDownloads internal constructor(
     private val notificationPermission: NotificationPermission,
     private val servers: AppServers,
     private val playingItemKey: () -> String?,
-    private val openUrl: (String) -> Boolean,
+    private val openUrl: suspend (String) -> Boolean,
 ) {
     private val scope = graph.scope.childScope()
     private val data = graph.data
@@ -88,8 +90,15 @@ class AppDownloads internal constructor(
         buildMap { for (connection in connections) putAll(connection.serverNames) }
     }.current(emptyMap())
 
+    /** The Jellyfin and Emby servers' addresses as the saved connections list them, by server id. */
+    private val knownServerAddresses: StateFlow<Map<String, List<String>>> = servers.connections.observeSummaries().map { connections ->
+        buildMap<String, List<String>> {
+            for (connection in connections) for (id in connection.serverNames.keys) put(id, get(id).orEmpty().union(connection.addresses).toList())
+        }
+    }.current(emptyMap())
+
     /** Where downloads live and what their files are called. */
-    val storage = DownloadStorageService(platform.storage, data.deviceSettings)
+    val storage = DownloadStorageService(platform.storage, data.deviceSettings, serverAddresses = { knownServerAddresses.value[it.value].orEmpty() })
 
     private val artwork = DownloadArtworkService(storage, http)
     private val downloader: TaskDownloader = platform.install(graph.http) {
@@ -137,6 +146,8 @@ class AppDownloads internal constructor(
             override fun client(serverId: ServerId): MediaBackend? = servers.manager.client(serverId)
 
             override fun isServerOnline(serverId: ServerId): Boolean = servers.manager.isServerOnline(serverId)
+
+            override suspend fun awaitOf(profileId: String): Boolean = servers.profiles.awaitOf(profileId)
         },
         watchStateNotifier = servers.watchStates,
         deletionNotifier = servers.deletions,
@@ -150,12 +161,18 @@ class AppDownloads internal constructor(
         playingItemKey = playingItemKey,
         clock = { graph.clock.now().toEpochMilliseconds() },
         parentScope = scope,
+        onWatchScopes = servers.watchState::setActiveClientScopesByServer,
     )
+
+    /** The servers downloads are running from or waiting for. */
+    val serversInUse: Flow<Set<ServerId>> = controller.changes.map {
+        controller.downloads.filterValues { it.status == DownloadedMediaStatus.QUEUED || it.status == DownloadedMediaStatus.DOWNLOADING }
+            .keys.mapNotNullTo(HashSet()) { parseGlobalKey(it)?.first }
+    }
 
     /** The background-work verdict the downloads warnings read (silent where [PlatformDownloads.backgroundWork] is null). */
     private val diagnostics = BackgroundWorkDiagnosticsService(
-        probe = platform.backgroundWork ?: NoBackgroundWork,
-        isSupported = platform.backgroundWork != null,
+        probe = platform.backgroundWork,
         foreground = graph.foreground,
         networkProbe = {
             val links = servers.connectivity.check()
@@ -168,7 +185,7 @@ class AppDownloads internal constructor(
     val dialogs = DownloadDialogs()
 
     /** The background-restriction pre-flight and banner. */
-    val warning = BackgroundDownloadWarning(diagnostics, data.deviceSettings, notificationPermission, { openUrl(it) }, scope)
+    val warning = BackgroundDownloadWarning(diagnostics, data.deviceSettings, notificationPermission, openUrl, scope)
 
     /** Deleting with a progress dialog. */
     val deletion = SmartDeletion(controller)
@@ -188,7 +205,7 @@ class AppDownloads internal constructor(
         }
         controller.setOfflineSource(servers.offlineMode)
         diagnostics.bindActivitySource(controller::downloadActivitySnapshot)
-        scope.launch { servers.profiles.active.map { it?.id }.distinctUntilChanged().collect(controller::setActiveProfileId) }
+        scope.launch { servers.profiles.activeId.collect(controller::setActiveProfileId) }
         scope.launch {
             controller.onConnectivityChanged(servers.connectivity.check())
             servers.connectivity.changes.collect(controller::onConnectivityChanged)
@@ -201,6 +218,7 @@ class AppDownloads internal constructor(
             servers.store.state.map { it.onlineServerIds.toSet() }.distinctUntilChanged().collect(::onServersOnline)
         }
         scope.launch { graph.foreground.filter { it }.collect { downloader.retryUnreachable() } }
+        scope.launch { servers.store.onlineServersChanges.filter { it.isNotEmpty() }.collect { downloader.retryUnreachable() } }
     }
 
     /**
@@ -228,10 +246,10 @@ class AppDownloads internal constructor(
     fun downloadsStore(parentScope: CoroutineScope, cardOptions: () -> CardOptions): DownloadsStore = DownloadsStore(
         controller = controller,
         prefs = data.libraryPrefs,
+        profileId = servers.profiles.active.value?.id,
         warning = warning,
         diagnostics = diagnostics.status,
         watchActions = servers.watchActions,
-        offline = servers.offlineMode.isOffline,
         clientFor = { serverId -> ServerId.tryParse(serverId)?.let(servers.manager::client) },
         serverNameOf = ::serverName,
         cardOptions = cardOptions,
@@ -294,9 +312,36 @@ fun AppSession.playDownloaded(item: MediaItem): Boolean {
     return true
 }
 
-/** A platform that tells no background-work signals: nothing to probe, no settings to open. */
-private object NoBackgroundWork : BackgroundWorkProbe {
-    override suspend fun backgroundWorkSignals(): Map<String, Any?>? = null
+/**
+ * Opens [item] of the Downloads screen: a movie, show, season or collection its offline screen ([downloadedScreen]), an
+ * album its own, which shows its downloaded tracks while offline; an episode plays, and a downloaded track among its
+ * album's (alone without one).
+ */
+fun AppSession.openDownloaded(item: MediaItem) {
+    val screen = downloadedScreen(item)
+    when {
+        screen != null -> navigator.navigate(screen)
+        item.kind == MediaKind.ALBUM -> musicScreens.open(item)
+        item.kind == MediaKind.TRACK -> {
+            val serverId = ServerId.tryParse(item.serverId) ?: return
+            val albumId = item.parentId ?: return musicScreens.playDownloaded(listOf(item), 0, album = false)
+            val tracks = downloads?.controller?.getDownloadedTracksForAlbum(buildGlobalKey(serverId, albumId)).orEmpty()
+            musicScreens.playDownloaded(tracks, tracks.indexOfFirst { it.globalKey == item.globalKey }, album = true)
+        }
+        else -> playDownloaded(item)
+    }
+}
 
-    override suspend fun openBackgroundSettings(target: BackgroundSettingsTarget): Boolean = false
+/**
+ * The offline screen a downloaded [item] opens on: a movie's or show's detail (a season's, which the detail opens as its
+ * show at that season), a collection's own screen (its downloaded titles); null for what plays or opens elsewhere
+ * (albums, episodes, tracks).
+ */
+internal fun downloadedScreen(item: MediaItem): Route? {
+    val serverId = { ServerId(checkNotNull(item.serverId) { "download without a server" }) }
+    return when (item.kind) {
+        MediaKind.MOVIE, MediaKind.SHOW, MediaKind.SEASON -> Route.MediaDetail(serverId(), item.id, offline = true)
+        MediaKind.COLLECTION -> Route.CollectionDetail(serverId(), item.id, offline = true)
+        else -> null
+    }
 }

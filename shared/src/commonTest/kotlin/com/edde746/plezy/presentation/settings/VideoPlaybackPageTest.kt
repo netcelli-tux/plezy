@@ -80,7 +80,21 @@ class VideoPlaybackPageTest {
     }
 
     @Test
-    fun enteringALibraryOrTitleScopeResetsTheGlobalValueAndLeavingItKeepsIt() = runTest {
+    fun theAspectRatioIsRememberedPerTitleUntilAnotherScopeIsChosenAndAgainAfterAReset() = runTest {
+        val (fixture, page) = playback()
+        assertEquals(T.settings.playerScopeTitle, page.rowOf<SettingChoiceRow>(Pb.BOX_FIT_SCOPE).valueLabel)
+
+        page.store.choose(Pb.BOX_FIT_SCOPE, PlayerSettingScope.GLOBAL.name)
+        runCurrent()
+        assertEquals(T.settings.playerScopeGlobal, page.rowOf<SettingChoiceRow>(Pb.BOX_FIT_SCOPE).valueLabel)
+
+        fixture.data.settingsBackup.resetAll()
+        runCurrent()
+        assertEquals(T.settings.playerScopeTitle, page.rowOf<SettingChoiceRow>(Pb.BOX_FIT_SCOPE).valueLabel)
+    }
+
+    @Test
+    fun enteringOrLeavingALibraryOrTitleScopeResetsTheGlobalValue() = runTest {
         val (fixture, page) = playback()
         val settings = fixture.data.deviceSettings
         settings.set(AppSettings.defaultPlaybackSpeed, 1.5)
@@ -93,10 +107,10 @@ class VideoPlaybackPageTest {
         settings.set(AppSettings.defaultPlaybackSpeed, 1.25)
         page.store.choose(Pb.PLAYBACK_SPEED_SCOPE, PlayerSettingScope.LIBRARY.name)
         runCurrent()
-        assertEquals(1.25, settings.value(AppSettings.defaultPlaybackSpeed), "keyed to keyed keeps the fallback")
+        assertEquals(1.25, settings.value(AppSettings.defaultPlaybackSpeed), "keyed to keyed keeps it")
         page.store.choose(Pb.PLAYBACK_SPEED_SCOPE, PlayerSettingScope.GLOBAL.name)
         runCurrent()
-        assertEquals(1.25, settings.value(AppSettings.defaultPlaybackSpeed))
+        assertEquals(1.0, settings.value(AppSettings.defaultPlaybackSpeed))
     }
 
     @Test
@@ -159,7 +173,7 @@ class VideoPlaybackPageTest {
     @Test
     fun bufferSizeWarnsOfASizeLargeForTheDevice() = runTest {
         val memory = 2048L * 1024 * 1024
-        val features = DeviceFeatures(hardwareDecoding = true, hdr = false, matchFrameRate = false, audioPassthrough = false, memoryBytes = memory)
+        val features = DeviceFeatures(hdr = false, audioPassthrough = false, memoryBytes = memory)
         val (_, page) = playback(SettingsPlatform(os = "Android", isTv = true, formFactor = FormFactor.TV, features = features))
         fun caption() = page.rowOf<SettingChoiceRow>(Pb.BUFFER_SIZE).caption
         assertEquals(T.settings.bufferSizeDescription, caption())
@@ -337,12 +351,12 @@ class VideoPlaybackPageTest {
         assertTrue(h264.checked)
         assertTrue(h264.locked)
         assertEquals(T.settings.videoCodecsAlwaysAccepted, h264.subtitle)
-        assertEquals("AV1, HEVC, H.264", row.valueLabel)
+        assertEquals("AV1, HEVC, H.264, VC-1", row.valueLabel)
         assertEquals(T.settings.videoCodecsDescription, row.caption)
 
         page.store.setChecked(Pb.VIDEO_CODECS, listOf("av1"))
         runCurrent()
-        assertEquals(listOf("hevc"), fixture.data.deviceSettings.value(AppSettings.refusedVideoCodecs))
+        assertEquals(listOf("hevc", "vc1"), fixture.data.deviceSettings.value(AppSettings.refusedVideoCodecs))
         val after = page.rowOf<SettingChecklistRow>(Pb.VIDEO_CODECS)
         assertEquals("AV1, H.264", after.valueLabel)
         assertTrue(after.options.single { it.id == "h264" }.checked)
@@ -398,6 +412,21 @@ class VideoPlaybackPageTest {
         runCurrent()
         assertTrue(fixture.data.deviceSettings.value(AppSettings.shuffleStartsFromBeginning))
         assertTrue(page.rowOf<SettingToggleRow>(Pb.SHUFFLE_FROM_BEGINNING).checked)
+    }
+
+    @Test
+    fun numberChoicesListTheValuesWithTheStoredOneAmongThem() = runTest {
+        val (_, page) = playback()
+        val delay = page.store.numberChoices(Pb.AUTO_SKIP_DELAY)
+        assertEquals((1..30).map { it.toString() }, delay.map { it.id }, "a short range lists every value")
+        assertEquals(T.settings.secondsUnit(5), delay.single { it.selected }.label)
+
+        assertEquals((1..10).toList() + (15..120 step 5), page.store.numberChoices(Pb.SEEK_SMALL).map { it.id.toInt() })
+        assertNull(page.store.setNumber(Pb.SEEK_SMALL, "47"))
+        runCurrent()
+        val skip = page.store.numberChoices(Pb.SEEK_SMALL)
+        assertEquals("47", skip.single { it.selected }.id, "a stored value between the steps stays listed")
+        assertEquals(listOf("45", "47", "50"), skip.map { it.id }.dropWhile { it != "45" }.take(3))
     }
 
     @Test

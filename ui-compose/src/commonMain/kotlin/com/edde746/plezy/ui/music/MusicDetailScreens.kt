@@ -12,7 +12,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import com.edde746.plezy.ui.components.ButtonStyle
 import com.edde746.plezy.ui.components.IconButtonStyle
@@ -47,6 +46,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import com.edde746.plezy.ui.focus.PageHeadSpec
+import com.edde746.plezy.ui.focus.rememberPageHeadSpec
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -60,6 +61,7 @@ import com.edde746.plezy.presentation.layout.CardShape
 import com.edde746.plezy.presentation.music.AlbumRow
 import com.edde746.plezy.presentation.music.AlbumStore
 import com.edde746.plezy.presentation.music.ArtistStore
+import com.edde746.plezy.presentation.music.MusicHeaderUi
 import com.edde746.plezy.presentation.music.MusicPlaylistStore
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.ui.components.EmptyState
@@ -77,6 +79,10 @@ import com.edde746.plezy.ui.cast.castInTopBar
 import com.edde746.plezy.ui.components.ScreenHeader
 import com.edde746.plezy.ui.downloads.DetailDownloadButton
 import com.edde746.plezy.ui.icons.PlezyIcons
+import dev.edde746.focus.FocusMemory
+import dev.edde746.focus.RestoreFocus
+import dev.edde746.focus.rememberFocus
+import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.probe.layoutProbe
 import com.edde746.plezy.ui.theme.LocalAppearance
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
@@ -104,9 +110,11 @@ private fun trackListPadding() = (LocalPlezyDimens.current.screenPadding - RowIn
  * An artist: the circular portrait, name, genres and bio with Play, Shuffle and Instant Mix, over the discography as
  * titled square grids (one untitled grid for one group); a card's long press opens its album's item [menu].
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ArtistScreen(store: ArtistStore, menu: MediaMenu, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val state by store.state.collectAsState()
+    val memory = rememberFocusMemory()
     val appearance = LocalAppearance.current
     val gap = LocalPlezyDimens.current.gutter
     val side = (LocalPlezyDimens.current.screenPadding - 3.dp).coerceAtLeast(8.dp)
@@ -118,36 +126,39 @@ fun ArtistScreen(store: ArtistStore, menu: MediaMenu, onBack: () -> Unit, modifi
             state.load == LoadState.LOADING -> LoadingState()
             header == null -> MusicLoadFailed(state.load, state.error, store::retry)
             else -> Box(Modifier.weight(1f).fillMaxWidth()) {
-                LazyVerticalGrid(
-                    mediaGridCells(CardShape.SQUARE, appearance),
-                    state = grid,
-                    contentPadding = PaddingValues(start = side, end = side, bottom = bottomPadding()),
-                    horizontalArrangement = Arrangement.spacedBy(gap),
-                    verticalArrangement = Arrangement.spacedBy(gap),
-                ) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        MusicDetailHeader(header, PlaceholderKind.ARTIST, compactArtwork = 140, onArtist = null, actions = {
-                            MusicActions(store::play, store::shuffle, if (state.instantMix) store::instantMix else null)
-                        })
-                    }
-                    when (state.load) {
-                        LoadState.ERROR -> item(span = { GridItemSpan(maxLineSpan) }) { ErrorState(state.error.orEmpty(), onRetry = store::retry) }
-                        LoadState.LOADING -> {}
-                        LoadState.EMPTY -> item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(T.messages.noItemsAvailable, icon = PlezyIcons.Album) }
-                        LoadState.CONTENT -> state.sections.forEachIndexed { index, section ->
-                            section.title?.let { title ->
-                                item(key = "section$index", span = { GridItemSpan(maxLineSpan) }) {
-                                    SectionTitle(title, Modifier.padding(start = 3.dp, top = 8.dp).layoutProbe("music.section.$index"))
+                val scroll = grid.rememberPageHeadSpec(LocalBringIntoViewSpec.current)
+                CompositionLocalProvider(LocalBringIntoViewSpec provides scroll) {
+                    LazyVerticalGrid(
+                        mediaGridCells(CardShape.SQUARE, appearance),
+                        state = grid,
+                        contentPadding = PaddingValues(start = side, end = side, bottom = bottomPadding()),
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        verticalArrangement = Arrangement.spacedBy(gap),
+                    ) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            MusicDetailHeader(header, PlaceholderKind.ARTIST, compactArtwork = 140, onArtist = null, actions = {
+                                MusicActions(memory, store::play, store::shuffle, if (state.instantMix) store::instantMix else null)
+                            })
+                        }
+                        when (state.load) {
+                            LoadState.ERROR -> item(span = { GridItemSpan(maxLineSpan) }) { ErrorState(state.error.orEmpty(), onRetry = store::retry) }
+                            LoadState.LOADING -> {}
+                            LoadState.EMPTY -> item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(T.messages.noItemsAvailable, icon = PlezyIcons.Album) }
+                            LoadState.CONTENT -> state.sections.forEachIndexed { index, section ->
+                                section.title?.let { title ->
+                                    item(key = "section$index", span = { GridItemSpan(maxLineSpan) }) {
+                                        SectionTitle(title, Modifier.padding(start = 3.dp, top = 8.dp).layoutProbe("music.section.$index"))
+                                    }
                                 }
-                            }
-                            itemsIndexed(section.cards, key = { _, card -> card.id }) { cardIndex, card ->
-                                PosterCard(
-                                    card,
-                                    onClick = { store.open(card.id) },
-                                    modifier = Modifier.fillMaxWidth().layoutProbe("music.card.$index.$cardIndex"),
-                                    shape = CardShape.SQUARE,
-                                    onLongClick = { store.card(card.id)?.let { menu.open(it, store.menuPlace) } },
-                                )
+                                itemsIndexed(section.cards, key = { _, card -> card.id }) { cardIndex, card ->
+                                    PosterCard(
+                                        card,
+                                        onClick = { store.open(card.id) },
+                                        modifier = Modifier.fillMaxWidth().rememberFocus(memory, card.id).layoutProbe("music.card.$index.$cardIndex"),
+                                        shape = CardShape.SQUARE,
+                                        onLongClick = { store.card(card.id)?.let { menu.open(it, store.menuPlace) } },
+                                    )
+                                }
                             }
                         }
                     }
@@ -155,67 +166,81 @@ fun ArtistScreen(store: ArtistStore, menu: MediaMenu, onBack: () -> Unit, modifi
             }
         }
     }
+    RestoreMusicFocus(memory, state.load, state.header)
 }
+
+/** Focus on a music page starts on Play once it shows, and comes back to what the page was left from. */
+@Composable
+private fun RestoreMusicFocus(memory: FocusMemory, load: LoadState, header: MusicHeaderUi?) =
+    RestoreFocus(memory, ready = load != LoadState.LOADING && header != null, fallback = MUSIC_PLAY_KEY)
 
 /**
  * An album: the cover, title, artist (opens the artist) and "year · N tracks · length" with Play, Shuffle, Instant
  * Mix and ⋮ (the album's item [menu]), over the track rows with a "Disc N" group header per disc on a multi-disc album.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AlbumScreen(store: AlbumStore, menu: MediaMenu, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val state by store.state.collectAsState()
+    val memory = rememberFocusMemory()
     Column(modifier.fillMaxSize().layoutProbe("music.album", reportsFocus = false)) {
         val list = rememberLazyListState()
         MusicScreenHeader(onBack, scrolled = { list.canScrollBackward })
         val header = state.header
+        val scroll = list.rememberPageHeadSpec(LocalBringIntoViewSpec.current)
         when {
             state.load == LoadState.LOADING -> LoadingState()
             header == null -> MusicLoadFailed(state.load, state.error, store::retry)
-            else -> LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(start = trackListPadding(), end = trackListPadding(), bottom = bottomPadding())) {
-                item {
-                    MusicDetailHeader(
-                        header,
-                        PlaceholderKind.ALBUM,
-                        compactArtwork = 200,
-                        onArtist = if (header.artistLinked) store::openArtist else null,
-                        actions = {
-                            MusicActions(
-                                store::play,
-                                store::shuffle,
-                                if (state.instantMix) store::instantMix else null,
-                                more = RowAction(PlezyIcons.MoreVert, T.common.options, "music.album.more") {
-                                    // Without what the row shows: Play, Instant Mix (on the row or in its fold), the download.
-                                    val onRow = setOfNotNull(
-                                        OnRow.PLAY,
-                                        OnRow.INSTANT_MIX.takeIf { state.instantMix },
-                                        OnRow.DOWNLOAD.takeIf { state.download != null },
-                                    )
-                                    store.item?.let { menu.open(it, store.menuPlace, onRow = onRow) }
-                                },
-                            ) {
-                                state.download?.let { DetailDownloadButton(it, store::download, Modifier.layoutProbe("music.album.download")) }
-
-                            }
-                        },
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
-                itemsIndexed(state.rows, key = { _, row -> if (row is AlbumRow.Track) row.row.key else "disc${(row as AlbumRow.DiscHeader).disc}" }) { index, row ->
-                    when (row) {
-                        is AlbumRow.DiscHeader -> GroupHeader(row.label)
-                        is AlbumRow.Track -> TrackRow(
-                            row.row,
-                            current = row.row.globalKey == state.playingKey,
-                            playing = state.playing,
-                            onClick = { store.playFrom(row.row.index) },
-                            onMenu = { store.track(row.row.index)?.let { menu.open(it, store.menuPlace) } },
+            else -> CompositionLocalProvider(LocalBringIntoViewSpec provides scroll) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(start = trackListPadding(), end = trackListPadding(), bottom = bottomPadding())) {
+                    item {
+                        MusicDetailHeader(
+                            header,
+                            PlaceholderKind.ALBUM,
+                            compactArtwork = 200,
+                            onArtist = if (header.artistLinked) store::openArtist else null,
+                            artistModifier = Modifier.rememberFocus(memory, "artist"),
+                            actions = {
+                                MusicActions(
+                                    memory,
+                                    store::play,
+                                    store::shuffle,
+                                    if (state.instantMix) store::instantMix else null,
+                                    more = RowAction(PlezyIcons.MoreVert, T.common.options, "music.album.more", Modifier.rememberFocus(memory, "more")) {
+                                        // Without what the row shows: Play, Instant Mix (on the row or in its fold), the download.
+                                        val onRow = setOfNotNull(
+                                            OnRow.PLAY,
+                                            OnRow.INSTANT_MIX.takeIf { state.instantMix },
+                                            OnRow.DOWNLOAD.takeIf { state.download != null },
+                                        )
+                                        store.item?.let { menu.open(it, store.menuPlace, onRow = onRow) }
+                                    },
+                                ) {
+                                    state.download?.let { DetailDownloadButton(it, store::download, Modifier.layoutProbe("music.album.download")) }
+                                }
+                            },
                         )
+                        Spacer(Modifier.height(8.dp))
                     }
+                    itemsIndexed(state.rows, key = { _, row -> if (row is AlbumRow.Track) row.row.key else "disc${(row as AlbumRow.DiscHeader).disc}" }) { index, row ->
+                        when (row) {
+                            is AlbumRow.DiscHeader -> GroupHeader(row.label)
+                            is AlbumRow.Track -> TrackRow(
+                                row.row,
+                                current = row.row.globalKey == state.playingKey,
+                                playing = state.playing,
+                                onClick = { store.playFrom(row.row.index) },
+                                modifier = Modifier.rememberFocus(memory, row.row.key),
+                                onMenu = { store.track(row.row.index)?.let { menu.open(it, store.menuPlace) } },
+                            )
+                        }
+                    }
+                    if (state.load == LoadState.ERROR) item { ErrorState(state.error.orEmpty(), onRetry = store::retry) }
                 }
-                if (state.load == LoadState.ERROR) item { ErrorState(state.error.orEmpty(), onRetry = store::retry) }
             }
         }
     }
+    RestoreMusicFocus(memory, state.load, state.header)
 }
 
 /**
@@ -224,21 +249,23 @@ fun AlbumScreen(store: AlbumStore, menu: MediaMenu, onBack: () -> Unit, modifier
  * each with its item [menu]. Edit mode (Done in the top bar, or Back, leaves it) edits the playlist as the video
  * playlist screen does: a row's handle drags it to a new place (pointer) or, selected, starts move mode (Up and Down move
  * it, Select saves, Back puts it back), its ✕ removes it; Down from Done goes to the first row's handle. Taking focus,
- * a row never leaves the header (artwork, title and actions) cut in half ([WholeHeaderSpec]). Harness names:
+ * a row never leaves the header (artwork, title and actions) cut in half ([WholeHeaderSpec]), and one of the header's
+ * controls brings the list to its top ([PageHeadSpec]). Harness names:
  * `music.playlist`, `music.playlist.<edit|delete|done>`, `music.track.<i>[.handle|.remove]`.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val state by store.state.collectAsState()
+    val memory = rememberFocusMemory()
     SystemBackHandler(enabled = state.editing) { if (!store.cancelMove()) store.edit(false) }
-    // Under a remote or a keyboard, Edit hands focus to Done (Edit leaves the row); leaving Edit mode hands it to Play.
+    // Under a remote or a keyboard, Edit hands focus to Done (Edit leaves the row); leaving Edit mode hands it to Play,
+    // or to the row that had it last where the header is scrolled away.
     val doneFocus = remember { FocusRequester() }
     val handles = remember { EditHandles() }
-    var leftEdit by remember { mutableIntStateOf(0) }
     var wasEditing by remember { mutableStateOf(false) }
     LaunchedEffect(state.editing) {
-        if (state.editing) doneFocus.requestFocus() else if (wasEditing) leftEdit++
+        if (state.editing) doneFocus.requestFocus() else if (wasEditing) memory.focus(MUSIC_PLAY_KEY)
         wasEditing = state.editing
     }
     Column(modifier.fillMaxSize().layoutProbe("music.playlist", reportsFocus = false)) {
@@ -259,7 +286,7 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
             },
         )
         val header = state.header
-        val reorder = rememberReorderState(0.dp)
+        val reorder = rememberReorderState(list, 0.dp)
         // Resolved by key against the rows as they are at the drop.
         val rows by rememberUpdatedState(state.rows)
         val drop = { key: String, to: Int ->
@@ -269,7 +296,7 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
         // Move mode keeps the moving row in view as it goes (the header is the list's first item).
         FollowMovingRow(list, remember(state.rows) { state.rows.map { it.key } }, state.moving, before = 1)
         val platformScroll = LocalBringIntoViewSpec.current
-        val scroll = remember(platformScroll, list) { WholeHeaderSpec(platformScroll, list) }
+        val scroll = list.rememberPageHeadSpec(remember(platformScroll, list) { WholeHeaderSpec(platformScroll, list) })
         when {
             state.load == LoadState.LOADING -> LoadingState()
             header == null -> MusicLoadFailed(state.load, state.error, store::retry)
@@ -278,10 +305,10 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
                     item {
                         MusicDetailHeader(header, PlaceholderKind.PLAYLIST, compactArtwork = 200, onArtist = null, actions = {
                             MusicActions(
+                                memory,
                                 store::play,
                                 store::shuffle,
                                 null,
-                                focusKey = leftEdit,
                                 actions = listOfNotNull(
                                     // Kept in place, dimmed, in Edit mode: nothing slides under a second tap.
                                     RowAction(PlezyIcons.Edit, T.common.edit, "music.playlist.edit", enabled = state.editable && !state.editing) { store.edit(true) }.takeIf { state.canDelete },
@@ -307,7 +334,7 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
                             )
                         }
                         if (!state.editing) {
-                            track(Modifier)
+                            track(Modifier.rememberFocus(memory, row.key))
                         } else {
                             MusicEditRow(
                                 index = index,
@@ -320,7 +347,7 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
                                     .then(if (reorder.dragging == null) Modifier.animateItem() else Modifier)
                                     .reorderItem(reorder, row.key, index),
                                 handle = if (state.editable) Modifier.reorderDrag(reorder, row.key, index, state.rows.size, drop) else Modifier,
-                                row = { track(Modifier.weight(1f)) },
+                                row = { track(Modifier.weight(1f).rememberFocus(memory, row.key)) },
                             )
                         }
                     }
@@ -328,12 +355,13 @@ fun MusicPlaylistScreen(store: MusicPlaylistStore, menu: MediaMenu, onBack: () -
             }
         }
     }
+    RestoreMusicFocus(memory, state.load, state.header)
 }
 
 /**
- * The music playlist list's scrolling for focus, over [platform]'s: where that would leave the header (the list's first
- * item: artwork, title, actions) partly in view, the list goes instead to its top, the header whole, when what takes
- * focus shows whole there, else to just past the header. Focus inside the header keeps [platform]'s scrolling.
+ * The music playlist list's scrolling for focus on its rows, over [platform]'s: where that would leave the header (the
+ * list's first item: artwork, title, actions) partly in view, the list goes instead to its top, the header whole, when
+ * what takes focus shows whole there, else to just past the header. Focus inside the header is [PageHeadSpec]'s.
  */
 @OptIn(ExperimentalFoundationApi::class)
 private class WholeHeaderSpec(private val platform: BringIntoViewSpec, private val list: LazyListState) : BringIntoViewSpec {

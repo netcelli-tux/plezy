@@ -72,6 +72,16 @@ data class SettingChoiceRow(
     override val subtitle: String? get() = valueSubtitleOf(valueLabel, caption)
 }
 
+/**
+ * The numbers from [min] to [max] a list offers: every one of up to 80, else every one to 10 and then each fifth, with
+ * the bounds and [current], which may be between.
+ */
+internal fun numberChoiceValues(min: Int, max: Int, current: Int): List<Int> {
+    val all = min..max
+    if (all.count() <= 80) return all.toList()
+    return all.filter { it <= 10 || it % 5 == 0 || it == max || it == current || it == min }
+}
+
 /** One value of a [SettingChoiceRow]; [id] is what the store's `choose` takes. [subtitle] is the menu's second line. */
 data class SettingChoiceOption(val id: String, val label: String, val selected: Boolean, val subtitle: String? = null)
 
@@ -97,7 +107,8 @@ data class SettingNumberRow(
 
 /**
  * A continuous value on a slider from [min] to [max] in [steps] divisions (0: continuous), [startLabel] and
- * [endLabel] under its ends, [valueLabel] beside it. Every move writes ([SettingsPageStore.setSlider]).
+ * [endLabel] under its ends, [valueLabel] beside it, [caption] (what the setting does; no Apple page has one) under the
+ * title. Every move writes ([SettingsPageStore.setSlider]).
  */
 data class SettingSliderRow(
     override val id: String,
@@ -110,6 +121,7 @@ data class SettingSliderRow(
     val startLabel: String?,
     val endLabel: String?,
     override val icon: SettingIcon? = null,
+    val caption: String? = null,
 ) : SettingRow
 
 /**

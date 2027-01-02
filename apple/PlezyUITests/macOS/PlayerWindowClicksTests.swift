@@ -6,30 +6,24 @@ import XCTest
 /// the device picker, Picture in Picture takes the video into the system's window and back, Back closes the player.
 /// In a window the green button puts the window in full screen. In full screen (entered at Home, before the player
 /// opens) the title bar the pointer brings down at the screen's top edge takes the click on its green button, and so
-/// does the title row's copy of it; each leaves full screen. Each control is hovered a moment before the click, as the
-/// pointer reaches it.
+/// does the title row's copy of it; each leaves full screen. A double click on the video enters full screen and a
+/// second leaves it. Each control is hovered a moment before the click, as the pointer reaches it. A click on the
+/// timeline or the volume leaves the keys with the video.
 final class PlayerWindowClicksTests: PlezyUITestCase {
-    private func server() throws -> String {
-        try XCTUnwrap(
-            ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"].flatMap { $0.isEmpty ? nil : $0 },
-            "PLEZY_DEV_SERVER names the server"
-        )
-    }
 
     func testTopButtonsActInAWindow() throws {
-        launchDev(arguments: ["--dev-server", try server()])
+        launchDev(arguments: ["--dev-server", Self.testServer])
         require("home.screen", timeout: 60, "Home")
         let window = app.windows.firstMatch.frame
         openEpisode()
+        pause()
         shot("window player")
         castAndPictureInPicture("in a window")
         // The window's green button, by its place: the title bar's buttons aren't in the element tree.
         raiseControls()
         pointerClick(at: CGPoint(x: window.minX + 62, y: window.minY + 16))
         if !waitUntil(10, { self.fullScreen }) { return fail("the green button over the player left the window as it was") }
-        // Lets the full screen animation finish before the shot.
-        sleep(2)
-        shot("window green to full screen")
+        shot("window green to full screen", settled: true)
         app.typeKey("f", modifierFlags: [])
         if !waitUntil(10, { !self.fullScreen }) { return fail("F didn't take the window out of full screen") }
         sleep(2)
@@ -37,13 +31,14 @@ final class PlayerWindowClicksTests: PlezyUITestCase {
     }
 
     func testTopButtonsActInFullScreen() throws {
-        launchDev(arguments: ["--dev-server", try server()])
+        launchDev(arguments: ["--dev-server", Self.testServer])
         require("home.screen", timeout: 60, "Home")
         let window = app.windows.firstMatch.frame
         pointerClick(at: CGPoint(x: window.minX + 62, y: window.minY + 16))
         if !waitUntil(10, { self.fullScreen }) { return fail("the green button at Home left the window as it was") }
         sleep(2)
         openEpisode()
+        pause()
         shot("full screen player")
         castAndPictureInPicture("in full screen")
         // The title bar down from the screen's top edge over the player, and its green button under the menu bar, by
@@ -62,6 +57,101 @@ final class PlayerWindowClicksTests: PlezyUITestCase {
         if !waitUntil(10, { !self.fullScreen }) { return fail("the title row's green button left the window in full screen") }
         enterFullScreenAgain()
         closePlayer("in full screen")
+    }
+
+    func testADoubleClickOnTheVideoTogglesFullScreen() throws {
+        launchDev(arguments: ["--dev-server", Self.testServer])
+        require("home.screen", timeout: 60, "Home")
+        openEpisode()
+        // Above the middle, clear of the controls.
+        element("player.video").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).doubleClick()
+        if !waitUntil(10, { self.fullScreen }) { return fail("a double click on the video left the window as it was") }
+        sleep(2)
+        shot("double click to full screen")
+        element("player.video").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).doubleClick()
+        if !waitUntil(10, { !self.fullScreen }) { return fail("a double click on the video left the window in full screen") }
+        sleep(2)
+        pause()
+        closePlayer("after the double clicks")
+    }
+
+    /// The mouse held on the video plays it at 2× until the button comes up, however long after the long-press time.
+    func testAHoldOnTheVideoPlaysFasterUntilItLifts() throws {
+        launchDev(arguments: ["--dev-server", Self.testServer])
+        require("home.screen", timeout: 60, "Home")
+        openEpisode()
+        let gestures = element("player.gestures")
+        let playhead = element("player.livePosition")
+        func position() -> Double { Double(playhead.label.dropFirst("position=".count)) ?? 0 }
+        let point = element("player.video").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        let before = position()
+        point.click(forDuration: 4, thenDragTo: point)
+        if !waitUntil(10, { gestures.label.contains("holds=1") && gestures.label.contains("after=1.00") }) {
+            return fail("the hold never ended: \(gestures.label)")
+        }
+        let played = position() - before
+        shot("after the hold")
+        XCTAssertTrue(gestures.label.contains("heldSpeed=2.00"), "the hold plays at 2×: \(gestures.label)")
+        XCTAssertGreaterThan(played, 6, "2× lasted as long as the button was down: \(gestures.label)")
+        pause()
+        closePlayer("after the hold")
+    }
+
+    /// A click on the timeline and a drag of it seek, and they and a click on the volume leave the keyboard's focus, and
+    /// with it the ring, on the video: the arrows go on seeking and changing the volume. Tab still brings focus to the
+    /// timeline, with the system's keyboard navigation on or off.
+    func testClicksOnTheBarLeaveTheKeysWithTheVideo() throws {
+        launchDev(arguments: ["--dev-server", Self.testServer])
+        require("home.screen", timeout: 60, "Home")
+        openEpisode()
+        pause()
+        raiseControls()
+        let scrub = require("player.scrub", timeout: 5, "the timeline")
+        func along(_ x: Double) -> XCUICoordinate { scrub.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)) }
+        let playhead = element("player.livePosition")
+        func position() -> Double { Double(playhead.label.dropFirst("position=".count)) ?? 0 }
+        func seeks(_ what: String, _ moved: (Double) -> Bool, _ act: () -> Void) {
+            let before = position()
+            act()
+            if !waitUntil(5, { moved(position() - before) }) { fail("\(what) leaves the position at \(position()), from \(before)") }
+        }
+        func staysOnVideo(after what: String) {
+            // Gives focus time to move; checked after that it didn't.
+            Thread.sleep(forTimeInterval: 1)
+            if keyboardFocus != "player.video" { fail("\(what) moves the keyboard's focus to \(keyboardFocus)") }
+        }
+
+        // From near the start, wherever the episode resumed.
+        along(0.2).click()
+        staysOnVideo(after: "a click near the timeline's start")
+        seeks("a click on the timeline", { $0 > 5 }) { along(0.5).click() }
+        staysOnVideo(after: "a click on the timeline")
+        shot("timeline clicked")
+        seeks("Left after the click", { $0 < 0 }) { app.typeKey(.leftArrow, modifierFlags: []) }
+        seeks("Right after the click", { $0 > 0 }) { app.typeKey(.rightArrow, modifierFlags: []) }
+        for (key, name) in [(XCUIKeyboardKey.downArrow, "Down"), (.upArrow, "Up")] {
+            app.typeKey(key, modifierFlags: [])
+            if !waitUntil(3, { (try? self.element("player.osd").snapshot())?.label.hasPrefix("Volume") == true }) {
+                fail("\(name) after a click on the timeline shows no volume")
+            }
+            // The message goes before the next key's.
+            _ = element("player.osd").waitForNonExistence(timeout: 5)
+        }
+        staysOnVideo(after: "Up after the click")
+        seeks("a drag of the timeline", { $0 > 0 }) { along(0.3).click(forDuration: 0.2, thenDragTo: along(0.7)) }
+        staysOnVideo(after: "a drag of the timeline")
+        require("player.volume", timeout: 5, "the volume").coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5)).click()
+        staysOnVideo(after: "a click on the volume")
+
+        for _ in 0..<30 where keyboardFocus != "player.scrub" {
+            app.typeKey(.tab, modifierFlags: [])
+            // The probe looks four times a second.
+            usleep(300_000)
+        }
+        if keyboardFocus != "player.scrub" { return fail("Tab never reached the timeline: focus on \(keyboardFocus)") }
+        shot("timeline reached by Tab")
+        seeks("Left on the focused timeline", { $0 < 0 }) { app.typeKey(.leftArrow, modifierFlags: []) }
+        if keyboardFocus != "player.scrub" { fail("Left moves focus off the timeline to \(keyboardFocus)") }
     }
 
     private func enterFullScreenAgain() {
@@ -87,6 +177,14 @@ final class PlayerWindowClicksTests: PlezyUITestCase {
         require("player.video", timeout: 60, "the player")
         // The first frame comes; picture in picture waits for it.
         sleep(5)
+    }
+
+    /// Paused, the controls stay up: while the video plays they hide 3 s after the pointer rests, which on a busy machine
+    /// comes between a control's hover and the click. The pause itself brings none up.
+    private func pause() {
+        app.typeKey(.space, modifierFlags: [])
+        raiseControls()
+        if !waitUntil(5, { self.element("player.playPause").label == "Play" }) { fail("Space doesn't pause the video") }
     }
 
     private func castAndPictureInPicture(_ mode: String) {
@@ -136,12 +234,6 @@ final class PlayerWindowClicksTests: PlezyUITestCase {
         target.hover()
         Thread.sleep(forTimeInterval: 1)
         target.click()
-    }
-
-    private func pointer(at point: CGPoint) -> XCUICoordinate {
-        let window = app.windows.firstMatch
-        return window.coordinate(withNormalizedOffset: .zero)
-            .withOffset(CGVector(dx: point.x - window.frame.minX, dy: point.y - window.frame.minY))
     }
 
     /// The window fills its screen, as it does in full screen.

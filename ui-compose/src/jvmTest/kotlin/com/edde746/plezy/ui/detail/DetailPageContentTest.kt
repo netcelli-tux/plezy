@@ -25,8 +25,6 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
-import androidx.navigationevent.NavigationEventDispatcher
-import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -38,6 +36,7 @@ import coil3.request.transformations
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
 import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.model.MediaKind
+import com.edde746.plezy.model.MediaRatingSource
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.detail.EpisodeDownloadUi
 import com.edde746.plezy.presentation.detail.MediaDetailUiState
@@ -45,6 +44,7 @@ import com.edde746.plezy.presentation.theme.Appearance
 import com.edde746.plezy.presentation.theme.AppearanceSettings
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.ui.adaptive.AdaptiveLayout
+import com.edde746.plezy.ui.backOwner
 import com.edde746.plezy.ui.components.OverlayHostBox
 import com.edde746.plezy.ui.image.SizedArtwork
 import com.edde746.plezy.ui.image.StillBlur
@@ -126,6 +126,47 @@ class DetailPageContentTest {
     }
 
     @Test
+    fun `an episode row shows its attributed ratings and announces them with source names`() = runComposeUiTest {
+        val season = DetailFixture.item("s1", MediaKind.SEASON, "Season 1") { copy(index = 1, parentId = "show") }
+        val episodes = listOf(
+            DetailFixture.item("e1", MediaKind.EPISODE, "Ozymandias") {
+                copy(
+                    index = 1,
+                    parentIndex = 1,
+                    parentId = "s1",
+                    grandparentId = "show",
+                    durationMs = 47 * 60 * 1000L,
+                    rating = 9.9,
+                    ratings = listOf(MediaRatingSource("imdb", 9.9), MediaRatingSource("tmdb", 9.6)),
+                    userRating = 9.0,
+                )
+            },
+            DetailFixture.item("e2", MediaKind.EPISODE, "Unrated") {
+                copy(index = 2, parentIndex = 1, parentId = "s1", grandparentId = "show", durationMs = 45 * 60 * 1000L)
+            },
+        )
+        val fixture = DetailFixture(
+            DetailFixture.item("show", MediaKind.SHOW, "Breaking Bad") {
+                copy(ratings = listOf(MediaRatingSource("imdb", 9.5)))
+            },
+            children = mapOf("show" to listOf(season), "s1" to episodes),
+            tv = false,
+        )
+        detail(fixture)
+
+        val expectedLabel = "${T.common.ratingSource.imdb} 9.9${T.detail.listSeparator}${T.common.ratingSource.tmdb} 96%"
+        onNode(hasText("1. Ozymandias") and hasClickAction()).assert(hasContentDescription(expectedLabel))
+        onNode(hasText("9.9", substring = true), useUnmergedTree = true).assertExists()
+        onNode(hasText("96%", substring = true), useUnmergedTree = true).assertExists()
+        onNode(hasText("★\u00A04.5", substring = true), useUnmergedTree = true).assertExists()
+        onNode(hasText("2. Unrated") and hasClickAction()).assert(
+            SemanticsMatcher("no rating content description") { node ->
+                node.config.getOrElseNullable(SemanticsProperties.ContentDescription) { null }.orEmpty().none { it.contains("IMDb") || it.contains("TMDB") }
+            },
+        )
+    }
+
+    @Test
     fun `season chips show a check when watched a ring when partly watched and nothing when unwatched`() = runComposeUiTest {
         detail(DetailFixture.show(tv = false, watched = listOf(3, 1, 0)))
         fun marks(index: Int) = listOf("check", "progress").filter {
@@ -181,11 +222,7 @@ class DetailPageContentTest {
 
     private fun ComposeUiTest.detail(fixture: DetailFixture, shown: (MediaDetailUiState) -> MediaDetailUiState = { it }) {
         setContent {
-            val owner = remember {
-                object : NavigationEventDispatcherOwner {
-                    override val navigationEventDispatcher = NavigationEventDispatcher()
-                }
-            }
+            val owner = remember { backOwner() }
             CompositionLocalProvider(
                 LocalNavigationEventDispatcherOwner provides owner,
                 LocalAppearance provides Appearance.of(AppearanceSettings(), FormFactor.HANDHELD, supporterUnlocked = false),

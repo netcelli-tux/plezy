@@ -1,5 +1,8 @@
 import SwiftUI
 import PlezyKit
+#if os(macOS)
+import AppKit
+#endif
 
 #if !os(tvOS)
 /// The top of the details on a phone, a tablet or the Mac: the title (its logo where it has one), an episode's own
@@ -14,15 +17,15 @@ struct DetailHeadline: View {
     let store: MediaDetailStore
     let menu: MediaMenu
     let centred: Bool
-    /// The widest the logo may be.
-    let logoWidth: CGFloat
+    /// Where the logo goes.
+    let logo: DetailLogoBox
 
     var body: some View {
         let alignment: HorizontalAlignment = centred ? .center : .leading
         let textAlignment: TextAlignment = centred ? .center : .leading
         VStack(alignment: alignment, spacing: 14) {
             VStack(alignment: alignment, spacing: 4) {
-                DetailTitleArt(hero: hero, centered: centred, maxWidth: logoWidth, maxHeight: centred ? 140 : 180, fontSize: 34)
+                DetailTitleArt(hero: hero, centered: centred, box: logo, fontSize: 34)
                     .anchorPreference(key: DetailTitleFrame.self, value: .bounds) { $0 }
                 if let episodeTitle = hero.episodeTitle {
                     Text(episodeTitle)
@@ -205,13 +208,16 @@ struct DetailEpisodesSection: View {
         .accessibilityIdentifier("detail.episodes")
         #if os(macOS)
         .onChange(of: state.initialFocus?.episodeId, initial: true) { _, id in
-            if id != nil, NSApp.isFullKeyboardAccessEnabled { keyboard = true }
+            if id != nil, KeyFocus.shared.active { keyboard = true }
         }
         .onChange(of: focus.wrappedValue) { _, key in
             if key == Self.entry {
                 enter()
             } else if keyboard, !entering, !Self.inList(key) {
-                keyboard = false
+                // Nothing has it for a moment as the arrows move it from row to row (`ArrowFocusable`).
+                DispatchQueue.main.async {
+                    if !entering, !Self.inList(focus.wrappedValue) { keyboard = false }
+                }
             }
         }
         #endif
@@ -220,7 +226,7 @@ struct DetailEpisodesSection: View {
     @ViewBuilder
     private var episodes: some View {
         if let list = state.episodes {
-            DetailSectionLoad(list.load, error: T.shared.messages.episodesLoadFailed, empty: T.shared.messages.noEpisodesFound, onRetry: store.retryEpisodes) {
+            DetailSectionLoad(list.load, error: T.shared.messages.episodesLoadFailed, empty: T.shared.messages.noEpisodesFoundGeneral, onRetry: store.retryEpisodes) {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(list.rows, id: \.id) { row in
                         episodeRow(row)
@@ -283,10 +289,10 @@ struct DetailEpisodesSection: View {
     }
 
     /// Where the keyboard comes into the list while its rows aren't buttons: a point at its top, in the key view loop
-    /// with the system's keyboard navigation on, as the first row is with it on.
+    /// while buttons are (`KeyFocus`), as the first row is with it on.
     @ViewBuilder
     private var keyboardEntry: some View {
-        if !keyboard, NSApp.isFullKeyboardAccessEnabled {
+        if !keyboard, KeyFocus.shared.active {
             Color.clear
                 .frame(height: 1)
                 .focusable()
@@ -303,6 +309,8 @@ struct DetailEpisodesSection: View {
         entering = true
         keyboard = true
         DispatchQueue.main.async {
+            // The new buttons first join the key view loop, where the arrows go on from.
+            NSApp.keyWindow?.recalculateKeyViewLoop()
             focus.wrappedValue = "ep/\(shown.id)"
             entering = false
         }
@@ -483,6 +491,10 @@ struct DetailEpisodeRow: View {
                         .backdropMutedForeground()
                         .lineLimit(2)
                 }
+                if !row.ratings.isEmpty {
+                    RatingsStrip(ratings: row.ratings, textSize: 12, weight: .regular, iconSize: 12, iconGap: 4, entryGap: 8)
+                        .backdropMutedForeground()
+                }
                 if let summary = row.summary {
                     Text(summary)
                         .font(.caption)
@@ -547,10 +559,10 @@ struct DetailCastRow: View {
 
     var body: some View {
         ShelfRow(title: T.shared.discover.cast, items: Array(cast.enumerated()), id: \.offset) { entry in
-            // The size of the catalog detail's cast portraits.
-            DetailCastCard(member: entry.element, width: dimens.cardWidth(.poster) * 0.8) {
-                if let route = store.castRoute(index: Int32(entry.offset)) { navigate(route) }
-            }
+            DetailCastCard(
+                member: entry.element, width: dimens.cardWidth(.poster) * 0.8,
+                action: entry.element.credit.flatMap { store.personRoute(credit: $0) }.map { route in { navigate(route) } }
+            )
             .accessibilityIdentifier("detail.cast.\(entry.offset)")
         }
         .accessibilityElement(children: .contain)
@@ -561,11 +573,12 @@ struct DetailCastRow: View {
 /// The overview, three lines until More opens the rest (Less closes it again), in `color` (the muted text colour by
 /// default); More shows only where the text runs past three lines, its press reaching out of the layout to a 44 pt
 /// target on touch screens. On Apple TV, whose focus can't scroll through text taller than the screen, More opens the
-/// whole text in a panel (`<id>.panel`) instead.
+/// whole text in a panel (`<id>.panel`) titled `title` instead.
 struct DetailOverview: View {
     let text: String
     var id = "detail.overview"
     var color: Color?
+    var title = T.shared.discover.overview
 
     @State private var expanded = false
     @State private var reading = false
@@ -622,7 +635,7 @@ struct DetailOverview: View {
         .appSheet(isPresented: $reading, id: "\(id).panel", size: .panel) {
             SheetPage(
                 id: "\(id).sheet",
-                title: T.shared.discover.overview,
+                title: title,
                 close: SheetAction(title: T.shared.common.close, id: "\(id).sheet.close") { reading = false }
             ) {
                 PagedScroll {
@@ -977,13 +990,14 @@ struct EpisodeThumbnail: View {
     }
 }
 
-/// A cast member's card: the round portrait (the person placeholder without one), then the name (two lines,
-/// broken between words) with the role right under it, centred under the portrait as the catalog's cast. The card is
+/// A cast member's card, the library's and the catalog's: the round portrait (the person placeholder without one), then
+/// the name (two lines, broken between words) with the role right under it, centred under the portrait. The card is
 /// `width` wide, or as wide as the name's longest word where the text size makes that wider, so no word is broken or cut.
+/// With `action` the portrait is a button; without, the card is focusable on tvOS so the remote can move along the shelf.
 struct DetailCastCard: View {
     let member: CastUi
     let width: CGFloat
-    let action: () -> Void
+    let action: (() -> Void)?
 
     /// The name's longest word at the current text size.
     @State private var wordWidth: CGFloat = 0
@@ -992,21 +1006,40 @@ struct DetailCastCard: View {
 
     var body: some View {
         let width = max(self.width, ceil(wordWidth))
-        VStack(alignment: .center, spacing: PosterCard.titleGap(artworkHeight: width)) {
-            Button(action: action) {
-                RemoteImage(artwork: member.image, size: CGSize(width: width, height: width)) { failed in
-                    if failed { ArtworkPlaceholder(kind: .person) }
+        if let action {
+            card(width) {
+                Button(action: action) {
+                    portrait(width)
+                        .contentShape(Circle())
+                        .focusRing(radius: width / 2)
                 }
-                .frame(width: width, height: width)
-                .background(Palette.surfaceContainerHighest)
-                .clipShape(Circle())
-                .contentShape(Circle())
-                .focusRing(radius: width / 2)
+                .cardButtonStyle(circular: true)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(member.name)
+                .accessibilityValue(member.role ?? "")
             }
-            .cardButtonStyle(circular: true)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(member.name)
-            .accessibilityValue(member.role ?? "")
+        } else {
+            card(width) { portrait(width) }
+                .accessibilityElement(children: .combine)
+                #if os(tvOS)
+                .focusable()
+                #endif
+        }
+    }
+
+    private func portrait(_ width: CGFloat) -> some View {
+        RemoteImage(artwork: member.image, size: CGSize(width: width, height: width)) { failed in
+            if failed { ArtworkPlaceholder(kind: .person) }
+        }
+        .frame(width: width, height: width)
+        .background(Palette.surfaceContainerHighest)
+        .clipShape(Circle())
+    }
+
+    /// The portrait over the name and the role; under a button portrait, the lines are the button's label already.
+    private func card(_ width: CGFloat, @ViewBuilder portrait: () -> some View) -> some View {
+        VStack(alignment: .center, spacing: PosterCard.titleGap(artworkHeight: width)) {
+            portrait()
             VStack(alignment: .center, spacing: 2) {
                 Text(member.name)
                     .font(Self.nameFont)
@@ -1030,31 +1063,57 @@ struct DetailCastCard: View {
                         .lineLimit(1)
                 }
             }
-            .accessibilityHidden(true)
+            .accessibilityHidden(action != nil)
         }
         .frame(width: width, alignment: .top)
     }
 }
 
-/// The extras ("Extras") as a shelf of cards (`caption` as theirs): each plays; its menu (a long press, a right click,
+/// The extras ("Extras") as a shelf of cards: each plays; its menu (a long press, a right click,
 /// a held Select) is the extra's shared menu where it has one (online).
 struct DetailExtrasRow: View {
     let extras: [MediaCardUi]
     let store: MediaDetailStore
     let menu: MediaMenu
-    var caption = true
 
     var body: some View {
         ShelfRow(title: T.shared.discover.extras, items: extras, id: \.id) { card in
             PosterCard(
-                card: card, shape: card.shape, caption: caption, onOpen: { store.playExtra(cardId: card.id) },
+                card: card, shape: card.shape, onOpen: { store.playExtra(cardId: card.id) },
                 onMenu: store.extraItem(cardId: card.id).map { item in
-                    { menu.open(item: item, place: store.menuPlace, extras: [], playTrailer: nil, onRow: []) }
+                    { menu.open(item: item, place: store.menuPlace()) }
                 }
             )
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("detail.extras")
+    }
+}
+
+/// The extras (a long press, a right click or a held Select opens an extra's menu) and the related hubs, each a shelf,
+/// ending in View all where they have more.
+struct DetailSupplements: View {
+    let state: MediaDetailUiState
+    let store: MediaDetailStore
+    let menu: MediaMenu
+    let navigate: (any Route) -> Void
+
+    var body: some View {
+        if !state.extras.isEmpty {
+            DetailExtrasRow(extras: state.extras, store: store, menu: menu)
+        }
+        ForEach(state.related, id: \.id) { hub in
+            HubShelf(
+                hub: hub,
+                onOpen: { card in if let route = store.relatedRoute(cardId: card.id) { navigate(route) } },
+                onMenu: { card in if let item = store.relatedItem(cardId: card.id) { menu.open(item: item, place: store.menuPlace()) } },
+                onViewAll: { if let route = store.relatedHubRoute(hubId: hub.id) { navigate(route) } }
+            )
+            #if !os(tvOS)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("detail.related")
+            #endif
+        }
     }
 }
 
@@ -1083,9 +1142,17 @@ struct DetailSectionLoad<Content: View>: View {
     }
 }
 
-/// The information: studio, directors and rating, each label muted beside its value.
+/// The information: studio, directors and rating, each label muted beside its value. On Apple TV one focus stop, so the
+/// page scrolls to it, unless not a `focusStop` (the TV detail page scrolls to it itself) or it holds names that open
+/// pages (`DetailInfoLinks`), which take focus instead.
 struct DetailInformation: View {
     let rows: [InfoRowUi]
+    var focusStop = true
+    var id = "detail.info"
+    /// A name's page (`MediaDetailStore.personRoute`, asked as a cast card asks it); nil: every name is plain.
+    var personRoute: ((MediaRole) -> RoutePerson?)?
+    /// The page's focus, which the names take as `<id>.<i>` (Apple TV), so focus comes back to the one opened.
+    var focus: FocusState<String?>.Binding?
 
     @Environment(\.formFactor) private var formFactor
 
@@ -1093,20 +1160,127 @@ struct DetailInformation: View {
         let tv = formFactor == .tv
         Grid(alignment: .topLeading, horizontalSpacing: tv ? 24 : 12, verticalSpacing: tv ? 12 : 6) {
             ForEach(rows, id: \.label) { row in
-                GridRow {
-                    Text(row.label).foregroundStyle(Palette.onSurfaceVariant)
-                    Text(row.value).foregroundStyle(Palette.onBackground).fixedSize(horizontal: false, vertical: true)
+                if row.links.isEmpty {
+                    GridRow {
+                        Text(row.label).foregroundStyle(Palette.onSurfaceVariant)
+                        Text(row.value).foregroundStyle(Palette.onBackground).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                } else {
+                    // On Apple TV the names are pills, taller than a line: the label beside them at their middle.
+                    GridRow(alignment: tv ? .center : .top) {
+                        Text(row.label).foregroundStyle(Palette.onSurfaceVariant)
+                        DetailInfoLinks(links: row.links, id: id, routes: row.links.map { link in personRoute?(link.credit) }, focus: focus)
+                    }
+                    .accessibilityElement(children: .contain)
                 }
-                .accessibilityElement(children: .combine)
             }
         }
         .font(tv ? .callout : .subheadline)
         .frame(maxWidth: .infinity, alignment: .leading)
         #if os(tvOS)
-        // One focus stop, so the page scrolls to it.
-        .focusable()
+        .informationStop(focusStop && rows.allSatisfy { row in row.links.allSatisfy { link in personRoute?(link.credit) == nil } })
         #endif
+        // Down from a rail lands on a name, however far it stands from the focused card.
+        .shelfFocusSection()
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("detail.info")
+        .accessibilityIdentifier(id)
     }
 }
+
+#if os(tvOS)
+private extension View {
+    /// One focus stop where `stop`; else focus goes only to what it holds (`focusable(false)` would keep it from that too).
+    @ViewBuilder
+    func informationStop(_ stop: Bool) -> some View {
+        if stop {
+            focusable()
+        } else {
+            self
+        }
+    }
+}
+#endif
+
+/// An information row's names (`InfoRowUi.links`), wrapping: each with a route a button that opens that person's page,
+/// the others plain. On Apple TV a pill, as every text button there; elsewhere plain text as a card's title link is
+/// (`CardLinkText`: underlined under the pointer, the link pointer on the Mac), list-separated, a stop for the keyboard
+/// and a button to VoiceOver. Each is `<id>.<i>`.
+private struct DetailInfoLinks: View {
+    let links: [InfoLinkUi]
+    let id: String
+    /// Each name's page, nil for a plain one.
+    let routes: [RoutePerson?]
+    let focus: FocusState<String?>.Binding?
+
+    @Environment(\.openRoute) private var openRoute
+
+    var body: some View {
+        #if os(tvOS)
+        FlowLayout(spacing: 12) {
+            ForEach(Array(links.enumerated()), id: \.offset) { index, link in
+                if let route = routes[index], let openRoute {
+                    let name = Button(link.text) { openRoute(route) }
+                        .pillButtonStyle()
+                        .accessibilityIdentifier("\(id).\(index)")
+                    if let focus {
+                        name.focused(focus, equals: "\(id).\(index)")
+                    } else {
+                        name
+                    }
+                } else {
+                    Text(link.text)
+                        .foregroundStyle(Palette.onBackground)
+                        .accessibilityIdentifier("\(id).\(index)")
+                }
+            }
+        }
+        #else
+        FlowLayout(spacing: 0, lineSpacing: 2) {
+            ForEach(Array(links.enumerated()), id: \.offset) { index, link in
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Group {
+                        if let route = routes[index], let openRoute {
+                            InfoLinkButton(text: link.text) { openRoute(route) }
+                        } else {
+                            Text(link.text)
+                        }
+                    }
+                    .accessibilityIdentifier("\(id).\(index)")
+                    if index < links.count - 1 {
+                        Text(T.shared.detail.listSeparator)
+                    }
+                }
+                .foregroundStyle(Palette.onBackground)
+            }
+        }
+        #endif
+    }
+}
+
+#if !os(tvOS)
+/// A name that opens a page: plain text in a plain button, underlined while the pointer is over it (the link pointer on
+/// the Mac, the pointer's highlight on an iPad), as a card's title link (`CardLinkText`).
+private struct InfoLinkButton: View {
+    let text: String
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text).underline(hovered).multilineTextAlignment(.leading)
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hovered = inside
+            #if os(macOS)
+            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            #endif
+        }
+        #if os(iOS)
+        .hoverEffect(.highlight)
+        #endif
+    }
+}
+#endif

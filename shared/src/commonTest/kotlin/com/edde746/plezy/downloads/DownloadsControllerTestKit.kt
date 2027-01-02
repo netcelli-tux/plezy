@@ -16,6 +16,7 @@ import com.edde746.plezy.model.parseGlobalKey
 import com.edde746.plezy.servers.Connectivity
 import com.edde746.plezy.servers.ConnectivityLink
 import com.edde746.plezy.servers.DeletionNotifier
+import com.edde746.plezy.servers.FakeOwnServers
 import com.edde746.plezy.servers.WatchStateNotifier
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
@@ -47,6 +48,10 @@ internal class FakeDownloadServers : DownloadServers {
     override fun client(serverId: ServerId): MediaBackend? = clients[serverId]
 
     override fun isServerOnline(serverId: ServerId): Boolean = serverId in clients && serverId !in offline
+
+    val own = FakeOwnServers()
+
+    override suspend fun awaitOf(profileId: String): Boolean = own.awaitOf(profileId)
 }
 
 /** Counts how often the notification permission was asked for; [gate] holds the ask while set. */
@@ -74,6 +79,7 @@ internal class ControllerHarness(
 ) {
     val servers = FakeDownloadServers()
     val watchNotifier = WatchStateNotifier()
+    val watchScopes = mutableMapOf<ServerId, String?>()
     val deletionNotifier = DeletionNotifier()
     val permission = RecordingNotificationPermission()
     var connectivity: Connectivity = Connectivity.of(ConnectivityLink.WIFI)
@@ -108,6 +114,7 @@ internal class ControllerHarness(
         activeProfileId = activeProfileId,
         loadOnStart = loadOnStart,
         retryOnManager = retryOnManager ?: manager::retryDownload,
+        onWatchScopes = { watchScopes += it },
     )
 
     private fun work(): List<Job> = controllerParent.children.flatMap { it.children }.toList()
@@ -142,7 +149,7 @@ internal class ControllerHarness(
     /** Loads the stored downloads as a start does: the manager's startup recovery, then the controller's reload. */
     suspend fun load() {
         recover()
-        controller.refresh()
+        controller.loadPersistedDownloads()
     }
 
     /**
@@ -175,7 +182,7 @@ internal class ControllerHarness(
             }
         }
         dms.pin(metadata.values)
-        controller.refresh()
+        controller.loadPersistedDownloads()
         for (key in downloads.keys - owned) if (key in metadata) controller.deleteDownload(key)
     }
 
@@ -196,7 +203,7 @@ internal class ControllerHarness(
             val dms = DmsHarness.create()
             val downloader = FakeNativeDownloader()
             val documents = DocumentTreeFake(failDeletes = setOf(DocumentTreeFake.CONTAINER_VIDEO_URI))
-            documents.addContainer(dms.storage, movie)
+            documents.addMovieContainer(dms.storage, movie)
             val h = ControllerHarness(dms, downloader, managerOf = { servers ->
                 dms.manager(clientResolver = { id, _ -> servers.client(id) }, downloader = downloader, safStorage = documents)
             })

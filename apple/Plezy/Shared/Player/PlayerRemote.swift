@@ -1,14 +1,6 @@
 import SwiftUI
 import PlezyKit
 
-#if os(macOS) || os(tvOS)
-import Combine
-#endif
-
-#if os(macOS)
-import Carbon.HIToolbox
-#endif
-
 #if os(tvOS)
 import GameController
 import UIKit.UIGestureRecognizerSubclass
@@ -16,9 +8,17 @@ import UIKit.UIGestureRecognizerSubclass
 /// A remote button as a key press and release (tvOS reports buttons whole, without repeats).
 @MainActor
 enum RemotePress {
+    /// The last Select to go down was an edge click or tap `RemoteSwipe` took as a skip. Claiming it cancels a click
+    /// for the video layer's button, but a tap's press begins and ends at once, so the button still fires for it.
+    static var selectTaken = false
+
     /// Whether the store's keymap used the press.
     @discardableResult
     static func send(_ key: InputKey, to store: PlayerStore) -> Bool {
+        if key == .select, selectTaken {
+            selectTaken = false
+            return true
+        }
         let handled = store.onInput(event: InputEventKeyDown(key: key, modifiers: KeyModifiers.companion.NONE, repeat: false, source: .remote))
         _ = store.onInput(event: InputEventKeyUp(key: key))
         return handled
@@ -150,6 +150,8 @@ struct RemoteSwipe: UIViewRepresentable {
         /// The arrow a Select going down on the touch surface's edge stands for, until it comes up.
         private var edgeClick: InputKey?
         private var edge: Bool?
+        /// The edge the finger last lifted off, and when: a tap on the surface reports its Select only after the lift.
+        private var lifted: (edge: Bool, at: ContinuousClock.Instant)?
         private var remotes: [GCMicroGamepad] = []
         private var connections: NSObjectProtocol?
 
@@ -213,8 +215,11 @@ struct RemoteSwipe: UIViewRepresentable {
             case .rightArrow: key = .right
             case .select:
                 if down {
-                    guard skips, let edge, store?.timeline.value.scrub == nil else { return false }
+                    RemotePress.selectTaken = false
+                    let tapped = lifted.flatMap { ContinuousClock.now - $0.at < Self.tapLift ? $0.edge : nil }
+                    guard skips, let edge = edge ?? tapped, store?.timeline.value.scrub == nil else { return false }
                     edgeClick = edge ? .right : .left
+                    RemotePress.selectTaken = true
                 }
                 guard let edgeClick else { return false }
                 key = edgeClick
@@ -242,6 +247,10 @@ struct RemoteSwipe: UIViewRepresentable {
         /// UIKit's long press (`UILongPressGestureRecognizer.minimumPressDuration`'s default).
         private static let longPress = Duration.milliseconds(500)
 
+        /// How long after the finger lifts off an edge a Select still counts as a tap there (a remote without a touch
+        /// surface, or the Remote app, reports no touch, so a later Select pauses as ever).
+        private static let tapLift = Duration.milliseconds(500)
+
         /// The Siri Remotes (micro gamepads) report where the finger is on the surface while the player shows, there
         /// and as they connect.
         func watchRemotes() {
@@ -264,6 +273,7 @@ struct RemoteSwipe: UIViewRepresentable {
 
         private func touched(x: Float, y: Float) {
             let edge = RemoteSurface.shared.edge(x: x, y: y)?.boolValue
+            if x != 0 || y != 0 { lifted = nil } else if let left = self.edge { lifted = (left, .now) }
             guard edge != self.edge else { return }
             self.edge = edge
             onEdge?(edge)
@@ -280,6 +290,8 @@ struct RemoteSwipe: UIViewRepresentable {
             connections = nil
             held = nil
             edgeClick = nil
+            lifted = nil
+            RemotePress.selectTaken = false
             holding?.cancel()
         }
 

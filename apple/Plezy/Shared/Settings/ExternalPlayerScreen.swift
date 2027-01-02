@@ -47,12 +47,14 @@ private struct ExternalPlayerContent: View {
                     }
                 }
                 if state.enabled {
-                    Section(external.selectPlayer) {
+                    Section {
                         ForEach(state.players, id: \.id) { player in
                             PlayerRow(player: player) { store.select(id: player.id) }
                         }
+                    } header: {
+                        SettingsSectionHeader(external.selectPlayer)
                     }
-                    Section(external.customPlayers) {
+                    Section {
                         ForEach(state.custom, id: \.id) { player in
                             HStack {
                                 PlayerRow(player: player) { store.select(id: player.id) }
@@ -70,6 +72,8 @@ private struct ExternalPlayerContent: View {
                         ) {
                             adding = true
                         }
+                    } header: {
+                        SettingsSectionHeader(external.customPlayers)
                     }
                 }
             }
@@ -161,6 +165,7 @@ private struct AddCustomPlayerSheet: View {
                         #endif
                         .onSubmit(save.action)
                         .accessibilityIdentifier("settings.external.value")
+                        .keepsTypedQuotes()
                         .formFieldRow()
                 }
                 SheetActionsSection(actions: [save, cancel])

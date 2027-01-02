@@ -16,8 +16,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
 
 class JellyfinExternalIdLookupTest {
     private fun series(id: String = "series-1", tmdb: Int = 42) =
@@ -30,11 +28,10 @@ class JellyfinExternalIdLookupTest {
         core: JellyfinCore,
         libraries: Map<String, Pair<String, String>> = emptyMap(),
         children: suspend (String) -> List<MediaItem> = { error("Season hierarchy must not be requested: $it") },
-        fetchItem: suspend (String) -> MediaItem? = { error("unused") },
         stampLibrary: suspend (MediaItem) -> MediaItem = { item ->
             libraries[item.id]?.let { (id, title) -> item.copy(libraryId = id, libraryTitle = title) } ?: item
         },
-    ) = JellyfinSearch(core, fetchLibraries = { error("unused") }, fetchItem = fetchItem, fetchChildren = children, stampLibrary = stampLibrary)
+    ) = JellyfinSearch(core, fetchLibraries = { error("unused") }, fetchChildren = children, stampLibrary = stampLibrary)
 
     @Test
     fun searchesEveryTitleAndUnionsTheIdVerifiedCopiesEachOneReaches() = runTest {
@@ -170,37 +167,85 @@ class JellyfinExternalIdLookupTest {
         }
     }
 
+    // findByExternalIdsAlone.
+
+    /** A library of [rows], newest first, that ignores a provider id asked for, as Jellyfin does, and serves pages and `Ids`. */
+    private fun library(request: RecordedRequest, rows: List<String>): FakeResponse {
+        request.query["Ids"]?.split(",")?.let { ids -> return items(*rows.filter { row -> ids.any { """"Id":"$it"""" in row } }.toTypedArray()) }
+        val start = request.query.getValue("StartIndex").toInt()
+        return items(*rows.drop(start).take(request.query.getValue("Limit").toInt()).toTypedArray())
+    }
+
+    @Test
+    fun `without a title the librarys own ids find the copies though the server ignores the ids asked for`() = runTest {
+        val rows = listOf(movie("other", 1), movie("movie-4k", 603), movie("movie-hd", 603), """{"Id":"bare","Type":"Movie","Name":"Bare"}""")
+        val server = testServer { library(it, rows) }
+
+        val matches = lookup(server.core(), mapOf("movie-hd" to ("library-hd" to "Movies")))
+            .findByExternalIdsAlone(ExternalIds(imdb = "tt0133093", tmdb = 603), MediaKind.MOVIE)!!
+
+        assertEquals(listOf("movie-4k" to null, "movie-hd" to "Movies"), matches.map { it.id to it.libraryTitle })
+        val read = server.requests.first().query
+        assertEquals("Movie", read["IncludeItemTypes"])
+        assertEquals("imdb.tt0133093,tmdb.603", read["AnyProviderIdEquals"])
+        assertEquals("ProviderIds", read["Fields"])
+        for (off in listOf("EnableImages", "EnableUserData", "EnableTotalRecordCount")) assertEquals("false", read[off], off)
+    }
+
+    @Test
+    fun `without a title a match on the second page is found and no later page is read`() = runTest {
+        val rows = List(2500) { movie("movie-$it", it) }
+        val server = testServer { library(it, rows) }
+
+        val matches = lookup(server.core()).findByExternalIdsAlone(ExternalIds(tmdb = 1700), MediaKind.MOVIE)!!
+
+        assertEquals("movie-1700", matches.single().id)
+        assertEquals(listOf("0", "1000", null), server.requests.map { it.query["StartIndex"] })
+    }
+
+    @Test
+    fun `without a title one no row has is not found once the library is read`() = runTest {
+        val rows = List(1000) { series("series-$it", it) }
+        val server = testServer { library(it, rows) }
+
+        assertEquals(emptyList(), lookup(server.core()).findByExternalIdsAlone(ExternalIds(tmdb = 5000), MediaKind.SHOW))
+        assertEquals(listOf("0", "1000"), server.requests.map { it.query["StartIndex"] })
+    }
+
+    @Test
+    fun `without a title it cannot run on no catalog id or another kind`() = runTest {
+        val server = testServer()
+        val lookup = lookup(server.core())
+
+        assertNull(lookup.findByExternalIdsAlone(ExternalIds(), MediaKind.MOVIE))
+        assertNull(lookup.findByExternalIdsAlone(ExternalIds(tmdb = 603), MediaKind.EPISODE))
+        assertEquals(emptyList(), server.requests)
+    }
+
     // fetchExternalIds.
 
-    private fun detail(core: JellyfinCore, json: String) = core.mapItem(Json.parseToJsonElement(json).jsonObject)
-
     @Test
-    fun externalIdsComeFromTheDetailProviderIds() = runTest {
-        val core = testServer().core()
-        val item = detail(core, """{"Id":"item-1","Type":"Movie","Name":"M","ProviderIds":{"Tmdb":"603","Imdb":"tt0133093","Tvdb":"169"}}""")
-        val requested = mutableListOf<String>()
+    fun itemsAreReadInOneIdsReadOfTheirProviderIdsAlone() = runTest {
+        val server = testServer { items(movie("item-2", 2), """{"Id":"item-3","Type":"Movie","Name":"Bare"}""") }
 
-        val ids = lookup(core, fetchItem = { requested += it; item }).fetchExternalIds("item-1")
+        val ids = lookup(server.core()).fetchExternalIds(listOf("item-2", "item-3", "item-gone"))
 
-        assertEquals(ExternalIds(imdb = "tt0133093", tmdb = 603, tvdb = 169), ids)
-        assertEquals(listOf("item-1"), requested)
+        assertEquals(ExternalIds(tmdb = 2), ids["item-2"])
+        assertFalse(ids.getValue("item-3").hasAny)
+        assertFalse("item-gone" in ids, "an item the server leaves out has no ids")
+        val request = server.requests.single()
+        assertEquals("/Items", request.path)
+        assertEquals("item-2,item-3,item-gone", request.query["Ids"])
+        assertEquals("ProviderIds", request.query["Fields"])
+        assertEquals("false", request.query["EnableImages"])
+        assertEquals("false", request.query["EnableUserData"])
     }
 
     @Test
-    fun anItemWithoutProviderIdsOrAMissingItemHasNoExternalIds() = runTest {
-        val core = testServer().core()
-        val bare = detail(core, """{"Id":"item-1","Type":"Movie","Name":"M"}""")
+    fun aFailedIdsReadFailsTheExternalIds() = runTest {
+        val server = testServer { FakeResponse(500, "boom") }
 
-        assertFalse(lookup(core, fetchItem = { bare }).fetchExternalIds("item-1").hasAny)
-        assertFalse(lookup(core, fetchItem = { null }).fetchExternalIds("item-1").hasAny)
-    }
-
-    @Test
-    fun aFailedDetailFetchFailsTheExternalIds() = runTest {
-        val core = testServer().core()
-        val failing = lookup(core, fetchItem = { throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "HTTP 500", statusCode = 500) })
-
-        val error = assertFailsWith<MediaServerHttpException> { failing.fetchExternalIds("item-1") }
+        val error = assertFailsWith<MediaServerHttpException> { lookup(server.core()).fetchExternalIds(listOf("item-1")) }
 
         assertTrue(error.statusCode == 500)
     }

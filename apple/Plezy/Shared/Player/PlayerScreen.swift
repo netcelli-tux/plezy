@@ -5,10 +5,6 @@ import PlezyKit
 import Combine
 #endif
 
-#if os(macOS)
-import Carbon.HIToolbox
-#endif
-
 /// The player (the shared `PlayerStore` decides, this only renders its state and forwards input): mpv's
 /// surface under a layer of controls (`PlayerOverlay`). Input goes to the store's keymap first, as the platform's raw
 /// events:
@@ -59,6 +55,12 @@ struct PlayerScreen: View {
     @State private var panelOpener: PlayerFocus?
     /// The transport bar's menu buttons that show and can take focus, by the tab each opens (`PlayerMenuButtonFrames`).
     @State private var menuButtons: Set<PlayerPanelTab> = []
+    /// The user's moves of focus (`FocusRestore.userMoves`) and the open menu as focus last moved.
+    @State private var focusMoves = 0
+    @State private var focusMenu: PlayerMenu?
+    /// The audio or subtitle card's track that lost focus with no move of the user's: its row went with the last video's
+    /// tracks as the next one opens. It gets focus back as the next video's tracks come (`TrackRegain`).
+    @State private var lostTrack: LostTrack?
     #endif
     #if os(macOS)
     /// The window's buttons for the title row in full screen (`PlayerWindowChrome`).
@@ -175,13 +177,10 @@ struct PlayerScreen: View {
             videoShown = true
             playback.surface.pictureInPicture.setUp()
         }
-        // The player holds landscape while the rotation lock is on and lets every orientation go as it closes; a turn
-        // asked for waits for the one under way.
+        // A turn asked for waits for the one under way.
         .background(PlayerOrientation.Transitions())
-        .onAppear { PlayerOrientation.playerShown(true, rotationLocked: state.rotationLocked?.boolValue ?? true) }
-        .onDisappear { PlayerOrientation.playerShown(false, rotationLocked: state.rotationLocked?.boolValue ?? true) }
-        .onChange(of: state.rotationLocked?.boolValue) { _, locked in
-            if let locked { PlayerOrientation.rotationLockChanged(locked) }
+        .onChange(of: state.rotationLocked?.boolValue, initial: true) { _, locked in
+            if let locked { PlayerOrientation.follow(rotationLocked: locked) }
         }
         #endif
         // The video's position value (`player.video`) follows the timeline while an assistive technology runs, which
@@ -199,13 +198,11 @@ struct PlayerScreen: View {
         // Wherever focus is (the video, a control), the remote's Back goes to the store; its Play/Pause, which tvOS
         // hands the command center instead while the video plays, is one toggle with the command center's.
         .onPlayPauseCommand { playback.nowPlaying.remotePlayPause() }
-        .onExitCommand {
-            if !RemotePress.send(.back, to: store) { store.dispatch(command: PlayerCommandBack.shared) }
-        }
+        .onExitCommand { back(state, to: store) }
         // A keyboard's Escape (the Simulator's Back among them) is no exit command: left alone, the cover's own Escape
         // shortcut dismissed the player from anywhere.
         .onKeyPress(.escape) {
-            if !RemotePress.send(.back, to: store) { store.dispatch(command: PlayerCommandBack.shared) }
+            back(state, to: store)
             return .handled
         }
         .background {
@@ -236,8 +233,34 @@ struct PlayerScreen: View {
             // moves focus.
             await FocusRestore.restore($focus, to: target, replacing: true)
         }
-        .onChange(of: focus) { _, new in
+        .onChange(of: focus) { old, new in
             store.onTimelineFocusChanged(focused: new == .scrub)
+            // Focus left a track of the card it is still in, with no move of the user's (a page closing, a pick or Menu
+            // changes the menu first). Back from the delay gives focus to its row past a track still listed.
+            if lostTrack == nil, case .menuItem(let index)? = old, FocusRestore.userMoves == focusMoves, let menu = state.menu,
+               menu == focusMenu, menu == .audio || menu == .subtitles,
+               new != .delayEntry || index >= state.shownTracks(menu) {
+                lostTrack = LostTrack(menu: menu, index: index, moves: focusMoves)
+            }
+            focusMoves = FocusRestore.userMoves
+            focusMenu = state.menu
+        }
+        // Once the card lists tracks again, the lost track's row (else the selected one's) gets focus back, unless the
+        // user moved focus meanwhile; the card changing ends it.
+        .task(id: TrackRegain(state, lost: lostTrack)) {
+            guard let lost = lostTrack else { return }
+            guard lost.menu == state.menu, FocusRestore.userMoves == lost.moves else {
+                lostTrack = nil
+                return
+            }
+            // The next video's list: its tracks, or its first frame with none (the subtitles' list holds Off alone
+            // meanwhile, the audio's nothing).
+            let rows = state.shownTracks(lost.menu)
+            guard rows > (lost.menu == .subtitles ? 1 : 0) || (rows > 0 && state.hasFirstFrame) else { return }
+            let index = lost.index < rows ? lost.index : Int(state.selectedEntry)
+            await FocusRestore.restore($focus, to: .menuItem(index), since: lost.moves, replacing: true)
+            // After the restore: clearing it changes the task's id, which would cancel it.
+            if !Task.isCancelled { lostTrack = nil }
         }
         // A key brought the controls up for the remote to move through: focus goes to the timeline (live: play/pause),
         // unless a menu is open.
@@ -320,6 +343,12 @@ struct PlayerScreen: View {
             guard Self.isPopUpMenu(notification), store.state.value.menu?.isNativeMenu == true else { return }
             store.dispatch(command: PlayerCommandCloseMenu.shared)
         }
+        .onDisappear {
+            menuHold?.cancel()
+            menuHold = nil
+            menusTracking = 0
+            PlayerMenuTracking.opened = nil
+        }
         #endif
     }
 
@@ -388,6 +417,15 @@ struct PlayerScreen: View {
         return !state.controlsVisible || focus == .scrub
     }
 
+    /// The remote's Back goes to the store; from a delay's card, which opens in its track menu's place, back to that menu.
+    private func back(_ state: PlayerUiState, to store: PlayerStore) {
+        if let delay = state.menu, delay == .subtitleDelay || delay == .audioDelay {
+            store.dispatch(command: PlayerCommandOpenMenu(menu: delay.parent))
+        } else if !RemotePress.send(.back, to: store) {
+            store.dispatch(command: PlayerCommandBack.shared)
+        }
+    }
+
     /// A swipe down opens the panel across the bottom from the same places (live: play/pause in the timeline's), as
     /// Down from the timeline does.
     private func swipeOpensPanel(_ state: PlayerUiState) -> Bool {
@@ -418,6 +456,8 @@ private struct PlayerInputLayer: View {
     @State private var pointerOnVideo = false
     /// A press on the video outlasted the long-press time: the video plays at 2× until it lifts (`InputEventHold`).
     @State private var holding = false
+    /// When the press on the video went down (its event's timestamp): a click's hold time runs from it.
+    @State private var pressedAt: TimeInterval?
     #endif
 
     var body: some View {
@@ -480,14 +520,19 @@ private struct PlayerInputLayer: View {
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { location in
                 let x = Float(location.x / max(width, 1))
-                _ = store.onInput(event: InputEventClick(x: x, clickCount: Int32(NSApp.currentEvent?.clickCount ?? 1)))
+                let held = pressedAt.flatMap { down in NSApp.currentEvent.map { max($0.timestamp - down, 0) } } ?? 0
+                _ = store.onInput(event: InputEventClick(x: x, heldMillis: Int64(held * 1000)))
             }
             // A press held still: 2× from the long-press time until it lifts, as under a finger; no click.
             .onLongPressGesture(minimumDuration: 0.5, maximumDistance: 10) {
                 holding = true
                 _ = store.onInput(event: InputEventHold(held: true))
             } onPressingChanged: { pressing in
-                guard !pressing, holding else { return }
+                if pressing {
+                    pressedAt = NSApp.currentEvent?.timestamp
+                    return
+                }
+                guard holding else { return }
                 holding = false
                 _ = store.onInput(event: InputEventHold(held: false))
             }
@@ -531,5 +576,36 @@ private struct PositionValue: ViewModifier {
 
     func body(content: Content) -> some View {
         content.accessibilityValue(timeline.state.positionLabel)
+    }
+}
+
+/// A track of the audio or subtitle card (`menu`) that lost focus at row `index` with no move of the user's, `moves`
+/// counting the user's moves then (`FocusRestore.userMoves`).
+private struct LostTrack: Equatable {
+    let menu: PlayerMenu
+    let index: Int
+    let moves: Int
+}
+
+private extension PlayerUiState {
+    /// How many rows the audio or subtitle card's track list has.
+    func shownTracks(_ menu: PlayerMenu) -> Int {
+        menu == .audio ? shownAudioTracks.count : shownSubtitleTracks.count
+    }
+}
+
+/// What the lost track's regain follows: the card open and, while a track is lost, its card's track list (gone as the
+/// next video opens, back as its tracks come) and the next video's first frame.
+private struct TrackRegain: Equatable {
+    let menu: PlayerMenu?
+    let tracks: Int
+    let firstFrame: Bool
+    let lost: LostTrack?
+
+    init(_ state: PlayerUiState, lost: LostTrack?) {
+        menu = state.menu
+        tracks = lost.map { state.shownTracks($0.menu) } ?? 0
+        firstFrame = lost != nil && state.hasFirstFrame
+        self.lost = lost
     }
 }

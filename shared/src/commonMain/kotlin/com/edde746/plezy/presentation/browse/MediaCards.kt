@@ -15,6 +15,7 @@ import com.edde746.plezy.model.formatEpisodeCode
 import com.edde746.plezy.presentation.layout.CardShape
 import com.edde746.plezy.presentation.layout.hubShape
 import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.presentation.ratings.formatRating
 import com.edde746.plezy.presentation.ratings.inlineRatingBadge
 import com.edde746.plezy.strings.T
 import kotlin.math.roundToInt
@@ -38,6 +39,10 @@ data class CardOptions(
     val mixedHub: Boolean = false,
     val showTitleImplied: Boolean = false,
 )
+
+/** Whether [this] item is drawn with the watched mark. Music never is: a played track or album is no video seen. */
+internal fun MediaItem.showsWatched(options: CardOptions): Boolean =
+    options.showWatchedIndicators && !kind.isMusic && isWatched && !hasActiveProgress
 
 /**
  * [this] item as a card shows it, its id the item's global key. [client] is the item's server, which sizes its images
@@ -65,8 +70,8 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         logo = Artwork.of(client, clearLogoPath, ImageKind.HERO_LOGO),
         summary = if (spoiler) null else summary?.takeIf { it.isNotBlank() },
         metadata = heroMetadata(),
-        // Music shows no watched marks: a played track or album is no video seen.
-        watched = options.showWatchedIndicators && !kind.isMusic && isWatched && !hasActiveProgress,
+        contentRating = contentRating?.let(::formatContentRating)?.takeIf { it.isNotEmpty() },
+        watched = showsWatched(options),
         progress = if (hasActiveProgress && offset != null && duration != null && duration > 0) offset.toDouble() / duration else null,
         unwatchedCount = if (options.showUnwatchedCount && !kind.isMusic) unwatchedCount ?: 0 else 0,
         minutesLeft = if (hasActiveProgress && offset != null && duration != null) ((duration - offset) / 60_000.0).roundToInt() else null,
@@ -76,6 +81,7 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         listRating = if (kind == MediaKind.COLLECTION) null else (ratings?.firstOrNull() ?: rating?.let { MediaRatingSource("", it) })?.let(::inlineRatingBadge),
         listSubtitle = if (seasonLink != null) gridCaption(options.showEpisodeNumber) else listSubtitle(options.showEpisodeNumber),
         seriesKey = seriesGlobalKey,
+        captionInLabel = kind == MediaKind.EPISODE,
     )
 }
 
@@ -209,13 +215,6 @@ fun MediaItem.heroMetadata(): String? {
         contentRating?.let(::formatContentRating),
         year?.toString(),
     ).joinToString(" • ")
-}
-
-/** A rating as cards write it: whole numbers bare, others with one decimal. */
-fun formatRating(value: Double): String {
-    if (value == kotlin.math.truncate(value)) return value.toLong().toString()
-    val tenths = (value * 10).roundToInt()
-    return "${tenths / 10}.${kotlin.math.abs(tenths % 10)}"
 }
 
 private fun ItemShape.toCardShape(): CardShape = when (this) {

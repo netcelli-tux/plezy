@@ -76,7 +76,7 @@ class DevLaunch private constructor(
     val play: DevPlay?,
     /**
      * `--dev-trackers <url>`: the tracker services' calls (Trakt, Simkl, MDBList, MyAnimeList, AniList and the OAuth
-     * relay) go to the fake tracker server at this http(s) URL (`tools/media/test_trackers.py`) instead of their hosts.
+     * relay) go to the fake tracker server at this http(s) URL (`tools/media/fake_trackers.py`) instead of their hosts.
      */
     val trackers: String?,
     /**
@@ -90,8 +90,8 @@ class DevLaunch private constructor(
      */
     val entry: DevEntry,
     /**
-     * `--dev-plex fixture|expired|<server url>`: plex.tv answered from recorded responses, or by an account owning the
-     * Plex Media Server at that URL ([httpClient]); the real plex.tv without it.
+     * `--dev-plex fixture|expired|no-address|[unnamed=]<server url>`: plex.tv answered from recorded responses, or by an
+     * account owning the Plex Media Server at that URL ([httpClient]); the real plex.tv without it.
      */
     val plex: DevPlex?,
     /**
@@ -169,6 +169,8 @@ class DevLaunch private constructor(
      * as an unreachable server ([DevLiveTvFailures]); later ones go through, so Retry loads.
      */
     val failLiveTv: DevLiveTvFailure?,
+    /** `--dev-live-history <minutes>`: every channel tuned comes with that much history to rewind into ([DevLiveHistory]). */
+    val liveHistory: Int?,
     /**
      * `--dev-unsynced-watch <n>`: once signed in, [n] watched marks of items the first server doesn't have are queued
      * for the active profile with every attempt used, as the server's refusals leave them ([seedDevSyncFailures]):
@@ -198,6 +200,12 @@ class DevLaunch private constructor(
      * on any device or simulator.
      */
     val memoryMegabytes: Int? = null,
+    /**
+     * `--dev-second-profile <url>`: once signed in, a second local profile, "Second" (id `dev-second`), on the first
+     * server's user and a made-up Jellyfin server at this address ([addDevSecondProfile]); a listener there that never
+     * answers holds a switch to it.
+     */
+    val secondProfile: String? = null,
 ) {
     companion object {
         /**
@@ -239,11 +247,13 @@ class DevLaunch private constructor(
             var serverTasks = false
             var noAudio = false
             var failLiveTv: DevLiveTvFailure? = null
+            var liveHistory: Int? = null
             var unsyncedWatch = 0
             var failingSyncRule = false
             var failDetail: DevDetailFailure? = null
             var failLibrary: DevLibraryFailure? = null
             var memoryMegabytes: Int? = null
+            var secondProfile: String? = null
             val given = linkedSetOf<String>()
             var i = 0
             while (i < args.size) {
@@ -293,10 +303,12 @@ class DevLaunch private constructor(
                     PLAYLIST -> playlist = read(name, value(), DevPlaylist::parse)
                     WATCH_ROOM -> watchRoom = read(name, value(), ::roomCode)
                     FAIL_LIVE_TV -> failLiveTv = read(name, value()) { v -> oneOf(DevLiveTvFailure.entries, v) }
+                    LIVE_HISTORY -> liveHistory = read(name, value()) { v -> v.toIntOrNull()?.takeIf { it > 0 } ?: throw IllegalArgumentException("not a number of minutes: $v") }
                     UNSYNCED_WATCH -> unsyncedWatch = read(name, value(), ::markCount)
                     FAIL_DETAIL -> failDetail = read(name, value()) { v -> oneOf(DevDetailFailure.entries, v) }
                     FAIL_LIBRARY -> failLibrary = read(name, value()) { v -> oneOf(DevLibraryFailure.entries, v) }
                     MEMORY -> memoryMegabytes = read(name, value(), ::megabytes)
+                    SECOND_PROFILE -> secondProfile = read(name, value(), ::httpUrl)
                     else -> throw IllegalArgumentException("unknown option $name")
                 }
             }
@@ -313,11 +325,14 @@ class DevLaunch private constructor(
             require(!revokeToken || servers.isNotEmpty()) { "$REVOKE_TOKEN needs $SERVER: it signs out of the first server" }
             require(unsyncedWatch == 0 || servers.isNotEmpty()) { "$UNSYNCED_WATCH needs $SERVER: it queues marks for the first server" }
             require(!failingSyncRule || servers.isNotEmpty()) { "$FAILING_SYNC_RULE needs $SERVER: it makes a rule on the first server" }
+            require(failLiveTv == null || liveHistory == null) { "$FAIL_LIVE_TV and $LIVE_HISTORY each replace the live TV source: pass one" }
+            require(secondProfile == null || servers.isNotEmpty()) { "$SECOND_PROFILE needs $SERVER: its profile shares the first server's user" }
             return DevLaunch(
                 dev, open, settings + listOfNotNull(language), servers, downloads, discord, crashReports, data, slowStartMillis, url, play,
                 trackers, trackersConnected, entry, plex, musicUrls, openMusic, openItem, openShowSchedule, seerr, supporter, edit, playlist, watchRoom,
                 automotive,
-                revokeToken, serverTasks, noAudio, failLiveTv, unsyncedWatch, failingSyncRule, failDetail, failLibrary, memoryMegabytes,
+                revokeToken, serverTasks, noAudio, failLiveTv, liveHistory, unsyncedWatch, failingSyncRule, failDetail, failLibrary, memoryMegabytes,
+                secondProfile,
             )
         }
 
@@ -438,12 +453,14 @@ class DevLaunch private constructor(
         private const val SERVER_TASKS = "--dev-server-tasks"
         private const val NO_AUDIO = "--dev-no-audio"
         private const val FAIL_LIVE_TV = "--dev-fail-live-tv"
+        private const val LIVE_HISTORY = "--dev-live-history"
         private const val UNSYNCED_WATCH = "--dev-unsynced-watch"
         private const val FAILING_SYNC_RULE = "--dev-failing-sync-rule"
         private const val MAX_DEV_MARKS = 50
         private const val FAIL_DETAIL = "--dev-fail-detail"
         private const val FAIL_LIBRARY = "--dev-fail-library"
         private const val MEMORY = "--dev-memory"
+        private const val SECOND_PROFILE = "--dev-second-profile"
 
         /** The options that take no value. */
         private val FLAGS = setOf(DEV, TRACKERS_CONNECTED, AUTOMOTIVE, REVOKE_TOKEN, SERVER_TASKS, NO_AUDIO, FAILING_SYNC_RULE)

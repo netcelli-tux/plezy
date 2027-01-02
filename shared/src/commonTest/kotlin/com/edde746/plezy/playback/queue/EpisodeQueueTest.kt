@@ -1,9 +1,6 @@
 package com.edde746.plezy.playback.queue
 
-import com.edde746.plezy.backend.AudioTrackPreference
 import com.edde746.plezy.backend.MediaBackend
-import com.edde746.plezy.backend.SubtitlePreference
-import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.LocalPlayQueue
 import com.edde746.plezy.model.MediaBrowserDialect
@@ -18,6 +15,7 @@ import com.edde746.plezy.plex.PlexClientEnvironment
 import com.edde746.plezy.plex.TEST_SERVER_ID
 import com.edde746.plezy.plex.jsonResponse
 import com.edde746.plezy.plex.testPlexClient
+import com.edde746.plezy.servers.FakeOnlineServers
 import com.edde746.plezy.servers.OnlineServers
 import com.edde746.plezy.servers.PlaybackStateStore
 import com.edde746.plezy.servers.QueueNavigationStatus
@@ -35,7 +33,7 @@ import kotlinx.coroutines.test.runTest
 class EpisodeQueueTest {
     private val playback = PlaybackStateStore()
 
-    private fun queue(vararg clients: MediaBackend) = EpisodeQueue(playback, FakeServers(*clients))
+    private fun queue(vararg clients: MediaBackend) = EpisodeQueue(playback, FakeOnlineServers(*clients))
 
     // Adjacency (the online path).
 
@@ -227,6 +225,39 @@ class EpisodeQueueTest {
         assertEquals("ep1", result.previous?.id)
     }
 
+    @Test
+    fun `a new player finds an episode added to the series since the last one`() = runTest {
+        val ep1 = jfEpisode("ep1", seriesId = "series-A")
+        val ep2 = jfEpisode("ep2", seriesId = "series-A")
+        val client = SeriesBackend(seriesEpisodes = listOf(ep1))
+        val queue = queue(client)
+        queue.onPlayerOpened(ep1)
+        queue.loadAdjacent(ep1)
+
+        client.seriesEpisodes = listOf(ep1, ep2)
+        queue.onPlayerOpened(ep2)
+        val result = queue.loadAdjacent(ep2)
+
+        assertEquals(QueueNavigationStatus.BOUNDARY, result.nextStatus)
+        assertEquals("ep1", result.previous?.id)
+    }
+
+    @Test
+    fun `series of the same id on two servers keep their own episodes`() = runTest {
+        val here = jfEpisode("7", seriesId = "1", serverId = "srv-a")
+        val there = jfEpisode("8", seriesId = "1", serverId = "srv-b")
+        val queue = queue(
+            SeriesBackend("srv-a", seriesEpisodes = listOf(here, jfEpisode("9", seriesId = "1", serverId = "srv-a"))),
+            SeriesBackend("srv-b", seriesEpisodes = listOf(there, jfEpisode("10", seriesId = "1", serverId = "srv-b"))),
+        )
+
+        queue.loadAdjacent(here)
+        playback.clearShuffle()
+        val result = queue.loadAdjacent(there)
+
+        assertEquals("10", result.next?.id)
+    }
+
     // A shuffled same-series queue, as a show shuffle publishes it.
 
     private val ep1 = jfEpisode("ep1", seriesId = "series-A")
@@ -342,7 +373,6 @@ class EpisodeQueueTest {
                 if (request.url.encodedPath == "/playQueues") jsonResponse(showQueueJson) else jsonResponse(windowJson)
             },
             environment = PlexClientEnvironment(specialsOrdering = { SpecialsOrdering.AIR_DATE }),
-            machineIdentifier = "machine-1",
         )
         val stale = jfEpisode("other", seriesId = "series-A")
         playback.setPlaybackFromLocalQueue(LocalPlayQueue(listOf(stale), currentIndex = 0), contextKey = "series-A")
@@ -357,7 +387,7 @@ class EpisodeQueueTest {
         assertEquals("POST /playQueues", create)
         assertEquals("/library/metadata/ep-2", createParams["key"])
         assertEquals("0", createParams["shuffle"])
-        assertEquals("server://machine-1/com.plexapp.plugins.library/library/metadata/show-1/allLeaves", createParams["uri"])
+        assertEquals("server://server-1/com.plexapp.plugins.library/library/metadata/show-1/allLeaves", createParams["uri"])
 
         // The queue's windows come from the server, around the playing entry.
         queue.onItemChanged(playback.loadedItems[2])
@@ -391,7 +421,7 @@ class EpisodeQueueTest {
 
     @Test
     fun aFailedPlexShowQueueClearsTheStaleQueueAndLeavesTheSeriesFallback() = runTest {
-        val client = testPlexClient({ jsonResponse("boom", status = 500) }, machineIdentifier = "machine-1")
+        val client = testPlexClient({ jsonResponse("boom", status = 500) })
         playback.setPlaybackFromLocalQueue(LocalPlayQueue(listOf(jfEpisode("other", seriesId = "series-A")), currentIndex = 0), contextKey = "series-A")
 
         queue(client).ensurePlexShowQueue(plexShowEpisode("ep-2"))
@@ -452,7 +482,7 @@ class EpisodeQueueTest {
      * `/allLeaves` with an episode as `key`. Any other request is a 404.
      */
     private fun recordedShowServer(ordering: SpecialsOrdering): MediaBackend {
-        val metadata = "server://machine-1/com.plexapp.plugins.library/library/metadata/"
+        val metadata = "server://server-1/com.plexapp.plugins.library/library/metadata/"
         var queued = emptyList<String>()
         var selected = 0
         fun queueJson() = """{"MediaContainer":{"playQueueID":42,"playQueueVersion":1,"playQueueSelectedItemID":${900 + selected},""" +
@@ -484,7 +514,6 @@ class EpisodeQueueTest {
                 }
             },
             environment = PlexClientEnvironment(specialsOrdering = { ordering }),
-            machineIdentifier = "machine-1",
         )
     }
 
@@ -522,6 +551,28 @@ class EpisodeQueueTest {
         val special = queue.play(opened.next!!, opened = false)
         assertEquals("s1e10", special.previous?.id)
         assertEquals("s1e11", special.next?.id)
+    }
+
+    @Test
+    fun serverOrderOnPlexFindsTheEpisodeBeforeTheOnePlayedOnlyWhenAsked() = runTest {
+        // Specials after the seasons, as the lists and downloads have them.
+        for ((opened, before) in listOf("s1e10" to "s1e9", "s1e13" to "s1e12", "s0e1" to "s1e14")) {
+            playback.clearShuffle()
+            val queue = queue(recordedShowServer(SpecialsOrdering.RESPECT_SERVER))
+            val item = plexShowEpisode(opened)
+            queue.play(item)
+            assertTrue(queue.mayHaveEarlier(item), opened)
+            assertEquals(before, queue.earlierEpisode(item)?.id, opened)
+        }
+    }
+
+    @Test
+    fun airDateOnPlexHasNothingBeforeItsQueuesFirst() = runTest {
+        val queue = queue(recordedShowServer(SpecialsOrdering.AIR_DATE))
+        val first = plexShowEpisode(recordedAllLeavesQueue.first())
+
+        assertNull(queue.play(first).previous)
+        assertFalse(queue.mayHaveEarlier(first))
     }
 
     @Test
@@ -701,6 +752,18 @@ class EpisodeQueueTest {
         assertEquals(listOf("fetchItem:next", "fetchItem:other"), client.calls)
     }
 
+    @Test
+    fun theEarlierEpisodeLooksAtTheFilePlayingOnly() = runTest {
+        // Episode 2 has a file of its own and one it shares with episode 1.
+        fun version(part: String, file: String) = MediaVersion("v-$part", parts = listOf(MediaPart(part, file = file)))
+        val e1 = jfEpisode("e1", "show").copy(mediaVersions = listOf(version("p1", "/e1-e2.mkv")))
+        val e2 = jfEpisode("e2", "show").copy(mediaVersions = listOf(version("p1", "/e1-e2.mkv"), version("p2", "/e2.mkv")))
+        val queue = queue(SeriesBackend(seriesEpisodes = listOf(e1, e2)))
+
+        assertSame(e1, queue.earlierEpisode(e2, playedPartId = "p2"))
+        assertNull(queue.earlierEpisode(e2, playedPartId = "p1"))
+    }
+
     // Downloads (the offline path).
 
     private fun downloaded(id: String, number: Int, file: String, season: Int = 1) = MediaItem(
@@ -737,33 +800,12 @@ class EpisodeQueueTest {
         assertEquals(AdjacentEpisodes.FAILED, EpisodeQueue.offlineAdjacent(downloaded("gone", 1, "/g.mkv"), episodes, SpecialsOrdering.SPECIALS_LAST))
     }
 
-    // Previous and the carry to another item.
+    // Previous.
 
     @Test
     fun previousRestartsOnlyPastThreeSeconds() {
         assertFalse(shouldRestartBeforePreviousItem(0.0))
         assertFalse(shouldRestartBeforePreviousItem(3.0))
         assertTrue(shouldRestartBeforePreviousItem(3.001))
-    }
-
-    @Test
-    fun theCarryKeepsTheVersionBySignatureAndDropsTracksWhenFollowingTheServer() {
-        val versions = listOf(MediaVersion("a", videoResolution = "1080", videoCodec = "h264"), MediaVersion("b", videoResolution = "4k", videoCodec = "hevc"))
-        val audio = AudioTrackPreference(language = "ja")
-        val subtitle = SubtitlePreference.Off
-
-        val carried = EpisodeCarry.of(versions, 1, TranscodeQualityPreset.entries.last(), audio, subtitle, null, followServerTrackSelections = false)
-        assertEquals(versions[1].signature, carried.versionSignature)
-        assertEquals(TranscodeQualityPreset.entries.last(), carried.quality)
-        assertEquals(audio, carried.audio)
-        assertEquals(subtitle, carried.subtitle)
-
-        val following = EpisodeCarry.of(versions, 1, null, audio, subtitle, subtitle, followServerTrackSelections = true)
-        assertEquals(versions[1].signature, following.versionSignature)
-        assertNull(following.audio)
-        assertNull(following.subtitle)
-        assertNull(following.secondarySubtitle)
-
-        assertNull(EpisodeCarry.of(versions, 5, null, null, null, null, followServerTrackSelections = false).versionSignature)
     }
 }

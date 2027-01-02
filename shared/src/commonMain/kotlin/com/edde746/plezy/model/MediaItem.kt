@@ -1,5 +1,6 @@
 package com.edde746.plezy.model
 
+import com.edde746.plezy.catalog.CatalogItem
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
@@ -39,11 +40,15 @@ data class MediaItem(
     val parentThumbPath: String? = null,
     val parentIndex: Int? = null,
     val index: Int? = null,
+    /** The last episode of a file that holds several, [index] being its first; else null. */
+    val indexEnd: Int? = null,
     val grandparentId: String? = null,
     val grandparentTitle: String? = null,
     val grandparentThumbPath: String? = null,
     val grandparentArtPath: String? = null,
     val grandparentBackdropPaths: List<String>? = null,
+    /** Jellyfin and Emby only: a track's performer, the first of several. Plex names one ([originalTitle]) without an id. */
+    val trackArtist: MediaRole? = null,
     val thumbPath: String? = null,
     val artPath: String? = null,
     val backdropPaths: List<String>? = null,
@@ -64,7 +69,8 @@ data class MediaItem(
     val ratings: List<MediaRatingSource>? = null,
     val isFavorite: Boolean? = null,
     val genres: List<String>? = null,
-    val directors: List<String>? = null,
+    /** Credits like [roles]', without [MediaRole.role]: the id opens the director's titles. */
+    val directors: List<MediaRole>? = null,
     val writers: List<String>? = null,
     val producers: List<String>? = null,
     val countries: List<String>? = null,
@@ -93,6 +99,8 @@ data class MediaItem(
     /** Plex only: the folder listing a [MediaKind.FOLDER] row opens; Jellyfin folders open by [id]. */
     val backendFolderKey: String? = null,
     val raw: JsonObject? = null,
+    /** The catalog entry a rendering-only stand-in shows ([CatalogItem.toMediaItem]); it has no server and is never stored. */
+    val catalogItem: CatalogItem? = null,
 ) {
     val dialect: MediaBrowserDialect? get() = backend.dialect
 
@@ -247,6 +255,14 @@ data class MediaItem(
 
     /** A track's performing artist: its own when it differs from the album artist's. */
     val trackArtistTitle: String? get() = if (kind == MediaKind.TRACK) originalTitle ?: albumArtistTitle else null
+
+    /** The artist an album's or a track's artist line opens: a track's performer, else the album artist. */
+    val linkedArtistId: String?
+        get() = when (kind) {
+            MediaKind.TRACK -> trackArtist?.id ?: grandparentId
+            MediaKind.ALBUM -> parentId
+            else -> null
+        }
 
     /** Home videos: movies by kind (their actions stay) that render as clips. */
     private val isHomeVideo: Boolean get() = kind == MediaKind.MOVIE && subtype == ContentTypes.CLIP

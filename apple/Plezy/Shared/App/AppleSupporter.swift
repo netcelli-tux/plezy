@@ -26,6 +26,8 @@ enum AppleSupporter {
             billing: AppleStoreBilling(),
             appIcons: icons
         )
+        // my-custom: themes and app icons free, no App Store purchase (the Mac DMG's mode).
+        .withMode(mode: .unlocked)
     }
 }
 

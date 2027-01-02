@@ -7,7 +7,7 @@
 name: Plezy
 
 options:
-  bundleIdPrefix: com.edde746
+  bundleIdPrefix: com.simoncelli
   createIntermediateGroups: true
   deploymentTarget:
     iOS: "17.0"
@@ -55,7 +55,7 @@ packages:
   # is the Swift engine over libmpv (MpvCore, MpvValue, the display layer and format) Plezy's player runs on.
   MPVKit:
     url: https://github.com/edde746/mpv-build
-    revision: bff757ecbb6087246e61ea3db41981d5d2420d4b # mpv-build pin
+    revision: f6d68bb262edc641f3f04c29b6fb778dd49ccb91 # mpv-build pin
   # Image loading and caching for posters and backgrounds: image loading is native, not in the shared core.
   Nuke:
     url: https://github.com/kean/Nuke
@@ -80,7 +80,7 @@ targetTemplates:
         PRODUCT_NAME: Plezy
         PRODUCT_MODULE_NAME: Plezy
         # One bundle ID for all three apps' releases; the Mac's Debug build has its own (Plezy-macOS below).
-        PRODUCT_BUNDLE_IDENTIFIER: com.edde746.plezy
+        PRODUCT_BUNDLE_IDENTIFIER: com.simoncelli.plezy.beta
         INFOPLIST_FILE: Plezy/Shared/Info.plist
         # The one Info.plist goes through the C preprocessor, in traditional mode, where two slashes start no comment
         # (Sparkle's feed URL), and without the warning for each apostrophe in its comment, which C would read as an
@@ -88,12 +88,13 @@ targetTemplates:
         # PLEZY_TVOS, PLEZY_MACOS).
         INFOPLIST_PREPROCESS: YES
         INFOPLIST_OTHER_PREPROCESSOR_FLAGS: -traditional -Wno-invalid-pp-token
-        INFOPLIST_KEY_CFBundleDisplayName: Plezy
-        # The local network prompt's purpose (iPhone, iPad; the Mac from macOS 15): reaching a media server at home. This English text is the key's base value; the prompt shows i18n's app.localNetworkUsage in
+        INFOPLIST_KEY_CFBundleDisplayName: Plezy Beta
+        # The local network prompt's purpose (iPhone, iPad; the Mac from macOS 15): reaching a media server and cast devices at home. This English text is the key's base value; the prompt shows i18n's app.localNetworkUsage in
         # the app's language, from the InfoPlist.strings the Kotlin phase below copies in.
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Plezy connects to your media servers on your local network.
-        # Export compliance: Plezy's own code only hashes, and its encryption is HTTPS (URLSession,
-        # and MPVKit's OpenSSL for FFmpeg's streams), which is exempt; App Store Connect then asks nothing at upload.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Plezy connects to your media servers and cast devices on your local network.
+        # Export compliance: its encryption is HTTPS (URLSession, and MPVKit's OpenSSL for FFmpeg's streams) and the
+        # cast links' AES-GCM and ECDH, which are the system's own (CryptoKit): both exempt, so App Store Connect asks
+        # nothing at upload.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         # Where the build is distributed (Info.plist's PlezyFlavor, a BuildFlavor name): the App Store's iOS and tvOS
         # builds by default; the release workflow builds the GitHub release's IPA with PLEZY_APPLE_FLAVOR=SIDELOADED, and the
@@ -216,10 +217,10 @@ targets:
         # Background audio for picture in picture, Files app access (Plezy/Shared/Info.plist's `#if PLEZY_IOS`).
         INFOPLIST_PREPROCESSOR_DEFINITIONS: PLEZY_IOS
         # Team signing for real devices: Xcode makes the development profile; simulators still sign to run locally.
-        DEVELOPMENT_TEAM: G88U5B5783
+        DEVELOPMENT_TEAM: 96TVJP4R5B
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
-        CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-iOS.entitlements
+        # my-custom: no multicast entitlement (Plezy-iOS.entitlements); team 96TVJP4R5B lacks Apple's grant.
     scheme:
       testTargets: [Plezy-iOS-UITests]
 
@@ -257,7 +258,7 @@ targets:
         INFOPLIST_PREPROCESSOR_DEFINITIONS: PLEZY_TVOS
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         # As the iOS app: team signing for a real Apple TV.
-        DEVELOPMENT_TEAM: G88U5B5783
+        DEVELOPMENT_TEAM: 96TVJP4R5B
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-tvOS.entitlements
@@ -276,7 +277,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: PlezyTopShelf
-        PRODUCT_BUNDLE_IDENTIFIER: com.edde746.plezy.TopShelfExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.simoncelli.plezy.beta.TopShelfExtension
         INFOPLIST_FILE: TopShelf/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Plezy Top Shelf
         TARGETED_DEVICE_FAMILY: "3"
@@ -284,7 +285,7 @@ targets:
         # writes the key for the app, not for an extension.
         INFOPLIST_KEY_UIRequiredDeviceCapabilities: arm64
         # As the app's: team signing for a real Apple TV.
-        DEVELOPMENT_TEAM: G88U5B5783
+        DEVELOPMENT_TEAM: 96TVJP4R5B
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: TopShelf/TopShelf.entitlements
@@ -327,13 +328,22 @@ targets:
         # keep theirs in their own containers on each device.
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: com.edde746.plezy.dev
+        # my-custom: sign the Release build (Xcode's direct distribution) with my team's Developer ID, in the hardened
+        # runtime with the release's entitlements: the archive is development-signed, and the developer-id export re-signs and
+        # notarizes it. Upstream's workflow signs it by hand after building instead.
+        Release:
+          DEVELOPMENT_TEAM: 96TVJP4R5B
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: Apple Development
+          ENABLE_HARDENED_RUNTIME: YES
+          CODE_SIGN_ENTITLEMENTS: Plezy/AppKit/Plezy-macOS.entitlements
     scheme:
       testTargets: [Plezy-macOS-UITests]
 
   Plezy-iOS-UITests:
     templates: [PlezyUITests]
     platform: iOS
-    sources: [PlezyUITests/Shared, PlezyUITests/iOS]
+    sources: [PlezyUITests/Shared, PlezyUITests/iOS, Plezy/Shared/StoreObserver.swift]
     dependencies:
       - target: Plezy-iOS
     settings:
@@ -343,7 +353,7 @@ targets:
   Plezy-tvOS-UITests:
     templates: [PlezyUITests]
     platform: tvOS
-    sources: [PlezyUITests/Shared, PlezyUITests/tvOS]
+    sources: [PlezyUITests/Shared, PlezyUITests/tvOS, Plezy/Shared/StoreObserver.swift]
     dependencies:
       - target: Plezy-tvOS
     settings:
@@ -356,6 +366,7 @@ targets:
     sources:
       - PlezyUITests/Shared
       - PlezyUITests/macOS
+      - Plezy/Shared/StoreObserver.swift
       # The full-screen title bar's placement, a pure function the tests check with screens (a camera housing's) the
       # test Mac may not have.
       - Plezy/AppKit/FullScreenTitleBarPlacement.swift

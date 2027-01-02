@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -27,8 +28,10 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.ComparableTimeMark
@@ -36,6 +39,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /**
@@ -90,14 +94,34 @@ class MultiServerManager(
 
     private val exhaustionDebounce = HashMap<ServerId, Job>()
 
-    // Servers whose exhaustion is being confirmed: exhaustion the probe itself raises is ignored.
-    private val endpointHealthChecks = HashSet<ServerId>()
+    // Re-checks in a row that found an offline server still down, since the user or the network last asked for it.
+    private val failedReChecks = HashMap<ServerId, Int>()
+
+    // Authentication sessions whose exhaustion is being confirmed: exhaustion the probe itself raises is ignored.
+    private val endpointHealthChecks = HashSet<Any>()
+
+    // The servers re-checked while they are offline; null: every one.
+    private var reCheckedServers: Set<ServerId>? = null
 
     private var activeHealthCheck: Deferred<Unit>? = null
     private var activeReconnect: Deferred<Unit>? = null
 
     // The one optimize or reconnect task running per server.
     private val activeTasks = HashMap<ServerId, Job>()
+
+    /**
+     * Each server's last bind attempt, running or ended, until a newer one replaces it or the server goes. One dropped
+     * here (its server removed, its account refused, another attempt) brings no server online.
+     */
+    private val connects = HashMap<ServerId, BindConnect>()
+
+    /** Counts the binds ([beginBind]): an attempt counts for the bind that made or reused it. */
+    private var bindSerial = 0
+
+    // Per server, the turn of the last health probe started ([startProbe]) and of the last one whose answer was applied
+    // ([answerCounts]): a bind's, a sweep's, a reconnect's or a refusal's check.
+    private val probeTurns = HashMap<ServerId, Int>()
+    private val appliedTurns = HashMap<ServerId, Int>()
 
     private var profileRefreshEpoch = 0
     private val profileRefreshGenerations = HashMap<String, Int>()
@@ -250,6 +274,14 @@ class MultiServerManager(
         return scope != null && scope.profileId != profileId
     }
 
+    /** Whether [server] is registered just so for [profileId], under [accountId] as [user]: connected, or being retried. */
+    fun isRegistered(server: PlexServerEntry, accountId: String, user: PlexTvUser, profileId: String): Boolean {
+        val serverId = server.serverId
+        return plexServers[serverId] == server &&
+            plexAccountByServer[serverId] == PlexAccountRef(accountId, user) &&
+            plexScopeByServer[serverId] == PlexProfileScopeId.of(serverId, profileId)
+    }
+
     fun serverDisplayName(serverId: ServerId): String =
         clients[serverId]?.serverName ?: plexServers[serverId]?.name ?: serverId.value
 
@@ -266,20 +298,23 @@ class MultiServerManager(
     }
 
     /** Publishes [serverId] online or offline, clearing its refusal. */
-    fun updateServerStatus(serverId: ServerId, online: Boolean) =
+    fun updateServerStatus(serverId: ServerId, online: Boolean) {
         applyHealth(serverId, if (online) HealthStatus.ONLINE else HealthStatus.OFFLINE)
+    }
 
     /**
      * Marks every server of [account] offline and refused for its token, without a client: a sign-in that failed at
      * startup still needs a server name for the "Sign in again" banner. A registration another profile left on one of
-     * these servers is dropped first. One snapshot.
+     * these servers is dropped first; [profileId]'s own stays as it is, with the user it was bound as. A server without
+     * one is only named: nothing connects it, or acts as the account's owner on it, until a new sign-in binds the
+     * profile again. One snapshot.
      */
     fun markPlexConnectionAuthError(account: PlexAccountServers, profileId: String) {
         for (server in account.servers) {
             val id = server.serverId
-            if (isRegisteredForOtherProfile(id, profileId)) forgetServer(id)?.let { closeLater(it) }
-            // The account's token was refused: nothing reaches plex.tv until a new sign-in binds the profile again.
-            registerPlexServer(id, server, account, PlexTvUser(account.accountId, account.accountToken), scope = null)
+            if (isRegisteredForOtherProfile(id, profileId)) forgetServer(id)
+            connects.remove(id)
+            if (id !in plexServers) plexServers[id] = server
             serverStatus[id] = false
             refused[id] = HealthStatus.AUTH_ERROR
         }
@@ -290,18 +325,19 @@ class MultiServerManager(
 
     /**
      * Binds [account]'s servers to [profileId], every server in parallel, their plex.tv calls running as [user] (the
-     * profile's Home user; the account itself by default). A Plex client that is online or refused moves to the new
-     * token and scope in place; any other server gets a new client on the first of its endpoints to answer, however
-     * slowly, and fails once its race found none. One status snapshot
-     * follows. A bind superseded by a newer one for the same account, or by a disconnect, commits nothing and returns
-     * empty.
+     * profile's Home user, or the account itself). A Plex client that is online or refused moves to its user's new
+     * token in place; another profile's or user's makes way for one of [user]'s own on the same endpoint. Any other server
+     * is connected on the first of its endpoints to answer. A connect still running after [PER_SERVER_CONNECT] no
+     * longer holds the bind up: its server counts as offline and comes online by itself once it answers. One status
+     * snapshot follows the bind, another each such connect. A bind superseded by a newer one for the same account, or
+     * by a disconnect, commits nothing and returns empty.
      *
-     * @return the servers that ended up bound.
+     * @return the servers bound by then.
      */
     suspend fun refreshTokensForProfile(
         account: PlexAccountServers,
         profileId: String,
-        user: PlexTvUser = PlexTvUser(account.accountId, account.accountToken),
+        user: PlexTvUser,
     ): Set<ServerId> {
         val accountId = account.accountId
         val epoch = profileRefreshEpoch
@@ -313,8 +349,14 @@ class MultiServerManager(
             return emptySet()
         }
         val bound = LinkedHashSet<ServerId>()
-        coroutineScope {
-            for (server in account.servers) launch { bindPlexServer(server, account, user, profileId, isStale, bound) }
+        try {
+            coroutineScope {
+                for (server in account.servers) launch { bindPlexServer(server, account, user, profileId, isStale, bound) }
+            }
+        } catch (e: CancellationException) {
+            // Left behind, it would hold the retries of every offline server off.
+            if (!isStale()) profileRefreshGenerations.remove(accountId)
+            throw e
         }
         if (isStale()) return emptySet()
         emitStatus()
@@ -338,58 +380,264 @@ class MultiServerManager(
         val existing = clients[serverId]
         if (existing is PlexServerClient && (serverStatus[serverId] == true || serverId in refused)) {
             try {
-                val applied = existing.applyProfileUpdate(server.accessToken, profileScope)
-                if (!applied || isStale() || clients[serverId] !== existing) return
-                registerPlexServer(serverId, server, account, user, profileScope)
+                val client = if (isOf(existing, serverId, account, user, profileScope)) {
+                    if (existing.applyToken(server.accessToken)) existing else return
+                } else {
+                    var created: PlexServerClient? = null
+                    existing.forProfile(server.accessToken, profileScope, eventsOf(server) { created }).also { created = it }
+                }
+                if (isStale() || clients[serverId] !== existing) {
+                    if (client !== existing) closeLater(client)
+                    return
+                }
+                val relisted = plexServers[serverId] != server
+                setClient(serverId, client)
+                val entry = registerPlexServer(serverId, server, account, user, profileScope)
                 refused.remove(serverId)
+                stopReChecks(serverId)
                 serverStatus[serverId] = true
                 bound += serverId
+                if (relisted || client !== existing) followNewEntry(entry, client)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (isStale() || clients[serverId] !== existing) return
                 Log.e(TAG, e) { "Failed to refresh ${server.name} for the profile" }
+                registerForProfile(serverId, server, account, user, profileScope)
                 serverStatus[serverId] = false
                 markRefusal(serverId, e)
             }
             return
         }
 
-        // A client another profile left here still carries that profile's token: drop it rather than keep it as the
-        // fallback while this profile connects, or a health probe could publish it as this profile's.
-        if (existing is PlexServerClient && existing.cacheServerId != profileScope.value) {
-            forgetServer(serverId)?.let { closeLater(it) }
+        val entry = registerForProfile(serverId, server, account, user, profileScope)
+        // The same server asked for again (plex.tv's list came with nothing new) waits for the connect that runs.
+        val running = (connects[serverId] as? PlexConnect)?.takeIf {
+            it.job.isActive && it.entry === entry && isRegisteredAs(entry, it.clientIdentifier, it.profileScope)
         }
-        registerPlexServer(serverId, server, account, user, profileScope)
+        running?.bind = bindSerial
+        val connect = running ?: startConnect(entry, account.clientIdentifier, profileScope)
+        val finished = try {
+            withTimeoutOrNull(PER_SERVER_CONNECT - connect.since.elapsedNow()) { connect.job.join() } != null
+        } catch (e: CancellationException) {
+            if (running == null) connect.job.cancel()
+            throw e
+        }
+        if (finished) {
+            if (isServerOnline(serverId)) bound += serverId
+        } else if (running == null) {
+            connectLate(connect)
+        }
+    }
+
+    /**
+     * Puts [server], registered under [clientIdentifier] and [profileScope], on the first of its endpoints that answers.
+     * A registered client whose token and profile scope still apply is kept and pointed there: playback reports, scrobbles
+     * and downloads hold that instance, and closing it would fail their later requests. Any other client is replaced by a
+     * new one. False, with nothing changed, once [stands] no longer holds: by default, that the server is registered so.
+     */
+    private suspend fun connectClient(
+        server: PlexServerEntry,
+        clientIdentifier: String,
+        profileScope: PlexProfileScopeId,
+        stands: () -> Boolean = { isRegisteredAs(server, clientIdentifier, profileScope) },
+    ): Boolean {
+        val serverId = server.serverId
+        val existing = clients[serverId] as? PlexServerClient
+        if (existing != null && existing.cacheServerId == profileScope.value && existing.token == server.accessToken) {
+            return reconnectClient(server, existing, clientIdentifier, stands)
+        }
+        val client = createClientForServer(server, clientIdentifier, profileScope)
+        if (!stands()) {
+            closeLater(client)
+            return false
+        }
+        clients[serverId]?.let { closeLater(it) }
+        setClient(serverId, client)
+        syncRelayEscape(serverId)
+        return true
+    }
+
+    /**
+     * A bind's attempt at a server, made or reused by bind [bind]: its [answer] is set only while it is the server's
+     * attempt in [connects].
+     */
+    private sealed class BindConnect(var bind: Int) {
+        lateinit var job: Job
+        var answer: HealthStatus? = null
+    }
+
+    /** A connect of Plex server [entry], registered under [clientIdentifier] and [profileScope]. */
+    private class PlexConnect(
+        val entry: PlexServerEntry,
+        val clientIdentifier: String,
+        val profileScope: PlexProfileScopeId,
+        val since: TimeMark,
+        bind: Int,
+    ) : BindConnect(bind)
+
+    /** The health probe of a Jellyfin or Emby user's client. */
+    private class MediaBrowserProbe(bind: Int) : BindConnect(bind)
+
+    private fun startConnect(entry: PlexServerEntry, clientIdentifier: String, profileScope: PlexProfileScopeId): PlexConnect {
+        val connect = PlexConnect(entry, clientIdentifier, profileScope, timeSource.markNow(), bindSerial)
+        connect.job = work.launch(start = CoroutineStart.LAZY) { connectPlexServer(entry, clientIdentifier, profileScope) }
+        connects[entry.serverId] = connect
+        connect.job.start()
+        return connect
+    }
+
+    /** A bind starts: the attempts it makes or reuses from now on are its own ([awaitFirstConnect], [answeredServerIds]). */
+    fun beginBind(): Int = ++bindSerial
+
+    /**
+     * Waits until bind [bind]'s attempt at one of [serverIds] has an answer that counts ([answeredServerIds]), or none of
+     * them runs any more: a profile with no server yet has nothing to go on with.
+     */
+    suspend fun awaitFirstConnect(serverIds: Set<ServerId>, bind: Int) {
+        while (answeredServerIds(serverIds, bind).isEmpty()) {
+            val running = serverIds.mapNotNull { id -> connects[id]?.takeIf { it.bind == bind && it.job.isActive } }
+            if (running.isEmpty()) return
+            select { for (attempt in running) attempt.job.onJoin {} }
+        }
+    }
+
+    /**
+     * Those of [serverIds] whose attempt by bind [bind] answered and still stands: online, or a Jellyfin or Emby user
+     * refused, which stays visible for its banner.
+     */
+    fun answeredServerIds(serverIds: Set<ServerId>, bind: Int): Set<ServerId> = serverIds.filterTo(HashSet()) { id ->
+        val attempt = connects[id]?.takeIf { it.bind == bind }
+        when (val answer = attempt?.answer) {
+            null -> false
+            HealthStatus.ONLINE -> isServerOnline(id)
+            else -> attempt is MediaBrowserProbe && refused[id] == answer
+        }
+    }
+
+    /** Gives [server], registered under [clientIdentifier] and [profileScope], a client ([connectClient]) and brings it online, if it answers. */
+    private suspend fun connectPlexServer(server: PlexServerEntry, clientIdentifier: String, profileScope: PlexProfileScopeId) {
+        val serverId = server.serverId
+        val existing = clients[serverId]
+        val job = currentCoroutineContext().job
+        fun stands() = connects[serverId]?.job === job && isRegisteredAs(server, clientIdentifier, profileScope)
         try {
-            val client = createClientForServer(server, account.clientIdentifier, profileScope)
-            if (isStale() || plexServers[serverId] !== server) {
-                closeLater(client)
-                return
-            }
-            clients[serverId]?.let { closeLater(it) }
-            clients[serverId] = client
+            val connected = withTimeoutOrNull(RECONNECT_TIMEOUT) { connectClient(server, clientIdentifier, profileScope, ::stands) }
+                ?: throw IllegalStateException("${server.name} didn't answer within $RECONNECT_TIMEOUT")
+            if (!connected) return
+            stopReChecks(serverId)
             serverStatus[serverId] = true
             refused.remove(serverId)
-            bound += serverId
-            syncRelayEscape(serverId)
+            connects[serverId]?.takeIf { it.job === job }?.answer = HealthStatus.ONLINE
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (isStale() || plexServers[serverId] !== server) return
+            if (!stands() || clients[serverId] !== existing) return
             Log.e(TAG, e) { "Failed to connect ${server.name}" }
             serverStatus[serverId] = false
             markRefusal(serverId, e)
         }
     }
 
-    // The single writer of a Plex server's registrations. A null scope keeps a recorded one.
-    private fun registerPlexServer(serverId: ServerId, server: PlexServerEntry, account: PlexAccountServers, user: PlexTvUser, scope: PlexProfileScopeId?) {
+    /**
+     * Lets [connect], which outlasted its bind, go on as its server's one task: retries leave the server to it. Its end
+     * is published.
+     */
+    private fun connectLate(connect: PlexConnect) {
+        val serverId = connect.entry.serverId
+        if (!isRegisteredAs(connect.entry, connect.clientIdentifier, connect.profileScope)) return
+        Log.i(TAG) { "${connect.entry.name} is still connecting: going on without it" }
+        serverStatus[serverId] = false
+        runServerTask(serverId) { connect.job.join() }
+        work.launch {
+            connect.job.join()
+            if (isRegisteredAs(connect.entry, connect.clientIdentifier, connect.profileScope)) emitStatus()
+        }
+    }
+
+    /** Whether [server] is still registered under the device id and the profile scope a connect of it was started with. */
+    private fun isRegisteredAs(server: PlexServerEntry, clientIdentifier: String, profileScope: PlexProfileScopeId): Boolean {
+        val serverId = server.serverId
+        return plexServers[serverId] === server &&
+            clientIdByServer[serverId] == clientIdentifier &&
+            plexScopeByServer[serverId] == profileScope
+    }
+
+    /**
+     * Registers [server] for the profile of [scope] before a client of its own answers. A client another profile or user
+     * left here still carries that one's token: it is dropped rather than kept as the fallback while this one connects,
+     * or a health probe could publish it as this one's. It isn't closed: the last playback reports of its own go out
+     * through it.
+     */
+    private fun registerForProfile(serverId: ServerId, server: PlexServerEntry, account: PlexAccountServers, user: PlexTvUser, scope: PlexProfileScopeId): PlexServerEntry {
+        val existing = clients[serverId]
+        if (existing is PlexServerClient && !isOf(existing, serverId, account, user, scope)) forgetServer(serverId)
+        return registerPlexServer(serverId, server, account, user, scope)
+    }
+
+    /** Whether [client], [serverId]'s, acts for [scope]'s profile as [user] of [account]: a profile can use a server through two accounts. */
+    private fun isOf(client: PlexServerClient, serverId: ServerId, account: PlexAccountServers, user: PlexTvUser, scope: PlexProfileScopeId): Boolean {
+        val bound = plexAccountByServer[serverId]
+        return client.cacheServerId == scope.value && bound?.id == account.accountId && bound.user.id == user.id
+    }
+
+    /**
+     * [server]'s new entry took the place of the one [client] connected with, whose endpoint races end as they notice:
+     * the client fails over along the new entry's endpoints, and they are raced once the server's running task is over.
+     */
+    private fun followNewEntry(server: PlexServerEntry, client: PlexServerClient) {
+        val serverId = server.serverId
+        work.launch {
+            client.updateEndpointPreferences(server.prioritizedEndpointUrls(client.baseUrl), switchToFirst = false)
+            activeTasks[serverId]?.join()
+            if (isCurrentPlex(server, client)) runServerTask(serverId) { reoptimizeServer(serverId, server, "server list") }
+        }
+    }
+
+    // The re-checks are the client's: a new one starts its own.
+    private fun setClient(serverId: ServerId, client: MediaBackend) {
+        if (clients[serverId] !== client) stopReChecks(serverId)
+        clients[serverId] = client
+    }
+
+    // The single writer of a Plex server's registrations.
+    /**
+     * Returns the entry [serverId] is registered with: [server], or the one it has when they are equal, which the races
+     * and connects under way were started with and go on by.
+     */
+    private fun registerPlexServer(serverId: ServerId, server: PlexServerEntry, account: PlexAccountServers, user: PlexTvUser, scope: PlexProfileScopeId): PlexServerEntry {
         clientIdByServer[serverId] = account.clientIdentifier
         plexAccountByServer[serverId] = PlexAccountRef(account.accountId, user)
-        plexServers[serverId] = server
-        if (scope != null) plexScopeByServer[serverId] = scope
-        (clients[serverId] as? PlexServerClient)?.bindPlexTvUser(user)
+        val entry = plexServers[serverId]?.takeIf { it == server } ?: server
+        plexServers[serverId] = entry
+        plexScopeByServer[serverId] = scope
+        (clients[serverId] as? PlexServerClient)?.let {
+            it.bindPlexTvUser(user)
+            it.serverName = entry.name
+        }
+        return entry
+    }
+
+    /** What the client of [server] reports counts while it is the registered one. */
+    private fun eventsOf(server: PlexServerEntry, client: () -> PlexServerClient?): PlexClientEvents = object : PlexClientEvents {
+        private val serverId = server.serverId
+
+        private fun isRegistered() = client().let { it != null && clients[serverId] === it }
+
+        override fun onAllEndpointsExhausted() {
+            work.launch { if (isRegistered()) onServerEndpointsExhausted(serverId) }
+        }
+
+        override fun onRequestRefused() {
+            work.launch { if (isRegistered()) onServerRequestRefused(serverId) }
+        }
+
+        override suspend fun onEndpointChanged(newUrl: String) = withContext(managerThread) {
+            if (!isRegistered()) return@withContext
+            Log.i(TAG) { "Endpoint changed for ${server.name} after failover: $newUrl" }
+            savePreferredEndpoint(serverId, newUrl, server)
+            syncRelayEscape(serverId)
+        }
     }
 
     /**
@@ -407,31 +655,16 @@ class MultiServerManager(
         var handedOver = false
         try {
             val first = race.first(server)
-            val events = object : PlexClientEvents {
-                override fun onAllEndpointsExhausted() {
-                    work.launch { onServerEndpointsExhausted(serverId) }
-                }
-
-                override fun onRequestRefused() {
-                    work.launch { onServerRequestRefused(serverId) }
-                }
-
-                override suspend fun onEndpointChanged(newUrl: String) {
-                    withContext(managerThread) {
-                        Log.i(TAG) { "Endpoint changed for ${server.name} after failover: $newUrl" }
-                        savePreferredEndpoint(serverId, newUrl, server)
-                        syncRelayEscape(serverId)
-                    }
-                }
-            }
+            var created: PlexServerClient? = null
             val client = plexConnector.createClient(
                 server = server,
                 endpoint = first,
                 failoverEndpoints = server.prioritizedEndpointUrls(first.url),
                 clientIdentifier = clientIdentifier,
                 profileScopeId = profileScope,
-                events = events,
+                events = eventsOf(server) { created },
             )
+            created = client
             try {
                 plexAccountByServer[serverId]?.let { client.bindPlexTvUser(it.user) }
                 savePreferredEndpoint(serverId, first.url, server)
@@ -452,25 +685,21 @@ class MultiServerManager(
 
     /**
      * Points [client], the registered client of [server], at the first of [server]'s endpoints that answers and keeps
-     * draining the race in the background like [createClientForServer]. False, with nothing changed, when [server],
-     * [client], or the device id or profile scope they were registered under, was replaced meanwhile.
+     * draining the race in the background like [createClientForServer]. False, with nothing changed, when [client]
+     * was replaced meanwhile or its registration no longer [stands].
      */
     private suspend fun reconnectClient(
         server: PlexServerEntry,
         client: PlexServerClient,
         clientIdentifier: String,
-        profileScope: PlexProfileScopeId,
+        stands: () -> Boolean,
     ): Boolean {
         val serverId = server.serverId
         val race = startEndpointRace(server, clientIdentifier)
         var handedOver = false
         try {
             val first = race.first(server)
-            val stale = clients[serverId] !== client ||
-                clientIdByServer[serverId] != clientIdentifier ||
-                plexScopeByServer[serverId] != profileScope ||
-                !promoteEndpoint(client, server, first.url)
-            if (stale) return false
+            if (clients[serverId] !== client || !stands() || !promoteEndpoint(client, server, first.url)) return false
             handedOver = true
             work.launch { drainOptimizations(race, client, server) }
             return true
@@ -560,10 +789,11 @@ class MultiServerManager(
     /**
      * Adds one Jellyfin or Emby user. A live client for the same connection that [MediaBrowserConnector.canReuse] is
      * kept and re-probed; otherwise a new client replaces it. The client becomes its machine's active one; another
-     * user's client on the machine stays for a later switch back. True when the health probe says online; false on any
-     * failure.
+     * user's client on the machine stays for a later switch back. Its health probe is the machine's bind attempt
+     * ([probeMediaBrowser]). Returns the probe's answer, or null when it took longer than [PER_SERVER_CONNECT] (it goes
+     * on) or anything failed.
      */
-    suspend fun addMediaBrowserConnection(connection: MediaBrowserConnection): Boolean {
+    suspend fun addMediaBrowserConnection(connection: MediaBrowserConnection): HealthStatus? {
         try {
             val existing = mediaBrowserByScope[connection.id]
             if (existing != null && mediaBrowserConnector.canReuse(existing.connection, connection)) {
@@ -573,11 +803,11 @@ class MultiServerManager(
             val connectionId = connection.id
             var created: MediaBrowserServerClient? = null
             val events = object : MediaBrowserClientEvents {
-                // Only the machine's active user speaks for it.
+                // Only the machine's active user speaks for it, through the client it has now.
                 private fun fromActiveUser(report: String, handle: suspend (ServerId) -> Unit) {
                     work.launch {
-                        if (!isActiveMediaBrowser(machineId, connectionId)) {
-                            Log.d(TAG) { "Ignoring $report from an inactive MediaBrowser client $connectionId" }
+                        if (!isActiveMediaBrowser(machineId, connectionId) || mediaBrowserByScope[connectionId] !== created) {
+                            Log.d(TAG) { "Ignoring $report from an inactive or replaced MediaBrowser client $connectionId" }
                             return@launch
                         }
                         handle(machineId)
@@ -593,53 +823,90 @@ class MultiServerManager(
                 }
             }
             val client = mediaBrowserConnector.createClient(connection, events)
+            val current = try {
+                mediaBrowserConnector.persistConnection(client.connection, expected = connection)
+            } catch (e: CancellationException) {
+                closeLater(client)
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, e) { "Failed to persist the connection of ${connection.serverName}" }
+                true
+            }
+            if (!current) {
+                Log.i(TAG) { "${connection.serverName} was removed or changed while it connected" }
+                closeLater(client)
+                return null
+            }
             created = client
             mediaBrowserByScope[connectionId]?.let { closeLater(it) }
             mediaBrowserByScope[connectionId] = client
-            clients[machineId] = client
-            activeMediaBrowser[machineId] = connectionId
-
-            val health = client.checkHealth()
-            val healthy = health == HealthStatus.ONLINE
-            // The probe suspended: another add may have replaced or removed this client, or made another user active.
-            if (mediaBrowserByScope[connectionId] !== client) {
-                Log.d(TAG) { "Ignoring the health of a replaced or removed client for ${connection.serverName}" }
-                return healthy
-            }
-            mediaBrowserHealth[connectionId] = health
-            if (!isActiveMediaBrowser(machineId, connectionId)) {
-                Log.d(TAG) { "Ignoring the health of an inactive user for ${connection.serverName}" }
-                return healthy
-            }
-            applyHealth(machineId, health)
-            Log.i(TAG) { "Added ${connection.serverName}${if (healthy) "" else " (unhealthy)"}" }
-            return healthy
+            startNetworkMonitoring()
+            return probeMediaBrowser(client)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, e) { "Failed to add ${connection.serverName}" }
-            return false
+            return null
         }
     }
 
     // An unchanged re-add: keep the live client, bind it as the machine's active user, probe it again.
-    private suspend fun reuseMediaBrowserClient(client: MediaBrowserServerClient): Boolean {
+    private suspend fun reuseMediaBrowserClient(client: MediaBrowserServerClient): HealthStatus? = probeMediaBrowser(client)
+
+    /**
+     * Makes [client] its machine's active one and probes it, as the machine's bind attempt: the attempt before it, any
+     * user's, is cancelled and no longer counts. Another user's online state or refusal is the machine's no longer:
+     * until the probe answers it is offline. The answer is applied only while the probe is still the machine's attempt,
+     * and published when the active user changed or the caller stopped waiting, so the server shows once it answers.
+     * Returns the answer, or null after [PER_SERVER_CONNECT] (a server that takes the connection and never answers):
+     * the probe goes on without the caller.
+     */
+    private suspend fun probeMediaBrowser(client: MediaBrowserServerClient): HealthStatus? {
         val connectionId = client.connection.id
         val machineId = client.connection.serverId
-        val rebound = !isActiveMediaBrowser(machineId, connectionId)
-        clients[machineId] = client
+        // Another user, or a fresh client of this one (a new token or address): nothing of the last one's state holds.
+        val rebound = !isActiveMediaBrowser(machineId, connectionId) || clients[machineId] !== client
+        setClient(machineId, client)
         activeMediaBrowser[machineId] = connectionId
-
-        val health = client.checkHealth()
-        mediaBrowserHealth[connectionId] = health
-        if (!isActiveMediaBrowser(machineId, connectionId)) {
-            Log.d(TAG) { "Ignoring a stale reuse result for ${client.connection.serverName}" }
-            return health == HealthStatus.ONLINE
+        if (rebound) {
+            serverStatus[machineId] = false
+            refused.remove(machineId)
+            // No probe started before is this client's.
+            appliedTurns[machineId] = startProbe(machineId)
         }
-        applyHealth(machineId, health)
-        // The machine's active user changed even when its status did not: client-map readers must see the swap.
-        if (rebound) emitStatus()
-        return health == HealthStatus.ONLINE
+        connects[machineId]?.job?.cancel()
+        val probe = MediaBrowserProbe(bindSerial)
+        var waiting = true
+        probe.job = work.launch(start = CoroutineStart.LAZY) {
+            val turn = startProbe(machineId)
+            val health = client.checkHealth()
+            if (connects[machineId] !== probe) {
+                Log.d(TAG) { "Ignoring the health of a superseded probe of ${client.connection.serverName}" }
+                return@launch
+            }
+            if (!answerCounts(machineId, turn)) {
+                // A probe of this same user started later has answered first: its answer is this attempt's.
+                probe.answer = mediaBrowserHealth[connectionId]
+                return@launch
+            }
+            probe.answer = health
+            mediaBrowserHealth[connectionId] = health
+            // The machine's active user changed even when its status did not: client-map readers must see the swap.
+            if (!applyHealth(machineId, health) && (rebound || !waiting)) emitStatus()
+            Log.i(TAG) { "Probed ${client.connection.serverName}: $health" }
+        }
+        connects[machineId] = probe
+        probe.job.start()
+        try {
+            withTimeoutOrNull(PER_SERVER_CONNECT) { probe.job.join() }
+        } catch (e: CancellationException) {
+            probe.job.cancel()
+            throw e
+        } finally {
+            waiting = false
+        }
+        if (probe.job.isActive) Log.i(TAG) { "${client.connection.serverName} is still answering its probe: going on without it" }
+        return probe.answer
     }
 
     private suspend fun applyConnectionUpdate(client: MediaBrowserServerClient, updated: MediaBrowserConnection) {
@@ -648,7 +915,9 @@ class MultiServerManager(
             return
         }
         try {
-            mediaBrowserConnector.persistConnection(updated)
+            if (!mediaBrowserConnector.persistConnection(updated, expected = updated)) {
+                Log.d(TAG) { "${updated.serverName} was removed or changed: its connection update isn't stored" }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -671,17 +940,32 @@ class MultiServerManager(
 
     private fun isActiveMediaBrowser(machineId: ServerId, connectionId: String): Boolean = activeMediaBrowser[machineId] == connectionId
 
+    /** A health probe of [serverId] starts: its turn, for [answerCounts]. */
+    private fun startProbe(serverId: ServerId): Int = ((probeTurns[serverId] ?: 0) + 1).also { probeTurns[serverId] = it }
+
+    /**
+     * Whether the answer of [serverId]'s probe of [turn] may be applied: no probe started after it has answered first.
+     * True records it as the last applied.
+     */
+    private fun answerCounts(serverId: ServerId, turn: Int): Boolean {
+        if ((appliedTurns[serverId] ?: 0) > turn) return false
+        appliedTurns[serverId] = turn
+        return true
+    }
+
     // Health.
 
-    private fun applyHealth(serverId: ServerId, status: HealthStatus) {
+    /** Applies [status] to [serverId]; true when that changed it and was published. */
+    private fun applyHealth(serverId: ServerId, status: HealthStatus): Boolean {
         val online = status == HealthStatus.ONLINE
         val refusal = if (status == HealthStatus.AUTH_ERROR || status == HealthStatus.ACCESS_DENIED) status else null
         val previousOnline = serverStatus[serverId]
         val previousRefusal = refused[serverId]
         serverStatus[serverId] = online
         if (refusal != null) refused[serverId] = refusal else refused.remove(serverId)
+        val changed = previousOnline != online || previousRefusal != refusal
 
-        if (previousOnline != online || previousRefusal != refusal) {
+        if (changed) {
             emitStatus()
             when (refusal) {
                 HealthStatus.AUTH_ERROR -> Log.w(TAG) { "Server $serverId rejected the token" }
@@ -689,18 +973,25 @@ class MultiServerManager(
                 else -> Log.d(TAG) { "Server $serverId online: $online" }
             }
         }
-        // Network changes re-probe every server, which the offline verdict rests on: monitor whenever one is online,
-        // including one a reconnect brought back after a session that started with everything unreachable.
-        if (online && serverId in clients) startNetworkMonitoring()
+        // A server that answers its probe with an error is offline without having exhausted an endpoint.
+        if (status == HealthStatus.OFFLINE) onServerEndpointsExhausted(serverId) else stopReChecks(serverId)
+        return changed
     }
 
+    /** A connect failed with [error]: its refusal, or none, replaces the last one's, which may be another profile's. */
     private fun markRefusal(serverId: ServerId, error: Throwable) {
-        refusalFor(error)?.let { refused[serverId] = it }
+        val refusal = refusalFor(error)
+        if (refusal != null) refused[serverId] = refusal else refused.remove(serverId)
     }
+
+    /** Whether [client] is still [serverId]'s, signed in as when [session] was read: a Plex client changes profile in place. */
+    private fun isCurrentSession(serverId: ServerId, client: MediaBackend, session: Any): Boolean =
+        clients[serverId] === client && client.authenticationSessionId === session
 
     /**
      * Probes every client in parallel (auth-required, so a revoked token reads as a refusal). Concurrent calls share
-     * one pass. A result for a client replaced meanwhile, or a MediaBrowser user no longer active, is not applied.
+     * one pass. A result for a client replaced or signed in as another profile meanwhile, or a MediaBrowser user no
+     * longer active, is not applied.
      */
     suspend fun checkServerHealth() {
         val active = activeHealthCheck ?: work.async { doCheckServerHealth() }.also { started ->
@@ -715,15 +1006,19 @@ class MultiServerManager(
         for ((serverId, client) in clients.toList()) {
             launch {
                 val connectionId = (client as? MediaBrowserServerClient)?.connection?.id
+                val session = client.authenticationSessionId
+                val turn = startProbe(serverId)
                 val status = client.checkHealth()
                 if (connectionId != null) {
-                    mediaBrowserHealth[connectionId] = status
+                    // The active user's answer only while no probe started after it has answered.
+                    val superseded = isActiveMediaBrowser(serverId, connectionId) && (appliedTurns[serverId] ?: 0) > turn
+                    if (mediaBrowserByScope[connectionId] === client && !superseded) mediaBrowserHealth[connectionId] = status
                     if (!isActiveMediaBrowser(serverId, connectionId)) {
                         Log.d(TAG) { "Ignoring a stale health result for $connectionId" }
                         return@launch
                     }
                 }
-                if (clients[serverId] !== client) {
+                if (!isCurrentSession(serverId, client, session) || !answerCounts(serverId, turn)) {
                     Log.d(TAG) { "Ignoring a stale health result for $serverId" }
                     return@launch
                 }
@@ -750,6 +1045,7 @@ class MultiServerManager(
                         connectivityDebounceJob = null
                         val first = connectivity.links.firstOrNull() ?: ConnectivityLink.NONE
                         Log.d(TAG) { "Connectivity changed (${connectivity.links}), re-optimizing all servers" }
+                        failedReChecks.clear()
                         reoptimizeAllServers("connectivity:${first.name.lowercase()}")
                         checkServerHealth()
                     }
@@ -897,11 +1193,7 @@ class MultiServerManager(
 
     // Reconnects.
 
-    /**
-     * Brings offline [server] back. A registered client whose token and profile scope still apply is kept and pointed
-     * at the endpoint that answers: playback reports, scrobbles and downloads hold that instance, and closing it would
-     * fail their later requests. Any other client is replaced by a new one.
-     */
+    /** Brings offline [server] back ([connectClient]). */
     private suspend fun reconnectServer(serverId: ServerId, server: PlexServerEntry) {
         val clientIdentifier = clientIdByServer[serverId] ?: run {
             Log.w(TAG) { "Cannot reconnect ${server.name}: no client identifier" }
@@ -913,25 +1205,9 @@ class MultiServerManager(
         }
         try {
             Log.d(TAG) { "Reconnecting ${server.name}" }
-            val existing = clients[serverId] as? PlexServerClient
-            if (existing != null && existing.cacheServerId == profileScope.value && existing.token == server.accessToken) {
-                if (!reconnectClient(server, existing, clientIdentifier, profileScope)) {
-                    Log.d(TAG) { "Ignoring a stale reconnection of ${server.name}" }
-                    return
-                }
-            } else {
-                val client = createClientForServer(server, clientIdentifier, profileScope)
-                if (plexServers[serverId] !== server ||
-                    clientIdByServer[serverId] != clientIdentifier ||
-                    plexScopeByServer[serverId] != profileScope
-                ) {
-                    closeLater(client)
-                    Log.d(TAG) { "Ignoring a stale reconnection of ${server.name}" }
-                    return
-                }
-                clients[serverId]?.let { closeLater(it) }
-                clients[serverId] = client
-                syncRelayEscape(serverId)
+            if (!connectClient(server, clientIdentifier, profileScope)) {
+                Log.d(TAG) { "Ignoring a stale reconnection of ${server.name}" }
+                return
             }
             updateServerStatus(serverId, online = true)
             Log.i(TAG) { "Reconnected ${server.name}" }
@@ -976,12 +1252,13 @@ class MultiServerManager(
     private suspend fun reconnectMediaBrowserServer(machineId: ServerId, client: MediaBrowserServerClient) {
         val connectionId = client.connection.id
         try {
+            val turn = startProbe(machineId)
             val status = client.checkHealth()
-            mediaBrowserHealth[connectionId] = status
-            if (!isActiveMediaBrowser(machineId, connectionId)) {
+            if (clients[machineId] !== client || !answerCounts(machineId, turn)) {
                 Log.d(TAG) { "Ignoring a stale reconnection result for $connectionId" }
                 return
             }
+            mediaBrowserHealth[connectionId] = status
             applyHealth(machineId, status)
         } catch (e: CancellationException) {
             throw e
@@ -1008,6 +1285,7 @@ class MultiServerManager(
         if (offline.isEmpty()) return
         Log.d(TAG) { "Reconnecting ${offline.size} offline servers" }
         CrashCapture.breadcrumb(Breadcrumb("servers", "Reconnecting ${offline.size} offline server(s)"))
+        failedReChecks.clear()
         if (forceRediscovery) {
             for (serverId in offline) preferredEndpoints.clear(serverId)
             plexServerListRefreshStartedAt.clear()
@@ -1027,25 +1305,27 @@ class MultiServerManager(
     /**
      * The app came back to the foreground (the library push channels are resumed by their owner first): probe health,
      * reconnect what is offline, then re-race demoted sessions, in that order, and retry what is still offline
-     * ([retryOfflinePlexServers]). Does nothing within [resumeProbeCooldown] of the last run.
+     * ([retryOfflinePlexServers]). Within [resumeProbeCooldown] of the last run only the offline servers are asked.
      */
     suspend fun probeAfterResume() {
         val now = timeSource.markNow()
         val last = lastResumeProbe
-        if (last != null && now - last < resumeProbeCooldown) return
-        lastResumeProbe = now
-        checkServerHealth()
+        val coolingDown = last != null && now - last < resumeProbeCooldown
+        if (!coolingDown) {
+            lastResumeProbe = now
+            checkServerHealth()
+        }
         reconnectOfflineServers()
         // A server woken by these probes may answer seconds later.
         retryOfflinePlexServers()
-        reoptimizeDemotedServers("resume")
+        if (!coolingDown) reoptimizeDemotedServers("resume")
     }
 
     /**
-     * Reconnects the offline Plex servers 2, 4, 8, 15 and 30 s after each attempt ends, then stops; a new call restarts
-     * the schedule. A server that sleeps to save power can be woken by a bind's probes yet answer only after they gave
-     * up, and nothing else retries it: a server whose connect failed has no client to report endpoint exhaustion, and a
-     * stable network reports no change.
+     * Reconnects the offline Plex servers 2, 4, 8, 15 and 30 s after each attempt ends, then every one to two minutes
+     * while one is re-checked ([setReCheckedServers]); a new call restarts the schedule. A server that sleeps to save
+     * power can be woken by a bind's probes yet answer only after they gave up, and nothing else retries it: a server
+     * whose connect failed has no client to report endpoint exhaustion, and a stable network reports no change.
      *
      * Every probe may wake such a server again, so only a profile bind pass and the app coming back start the schedule,
      * never [refreshTokensForProfile]: a failed reconnect fetches the server list again through it, which would renew
@@ -1056,9 +1336,10 @@ class MultiServerManager(
     fun retryOfflinePlexServers() {
         offlineRetries?.cancel()
         offlineRetries = work.launch {
-            for (wait in OFFLINE_RETRY_DELAYS) {
-                if (offlineRetryTargets().isEmpty()) return@launch
-                delay(wait)
+            var attempt = 0
+            while (offlineRetryTargets().isNotEmpty()) {
+                delay(OFFLINE_RETRY_DELAYS.getOrNull(attempt) ?: reCheckBackoff(attempt))
+                attempt++
                 if (profileRefreshGenerations.isNotEmpty()) continue
                 val targets = offlineRetryTargets()
                 Log.d(TAG) { "Retrying ${targets.size} offline Plex servers" }
@@ -1069,19 +1350,46 @@ class MultiServerManager(
         }
     }
 
-    private fun offlineRetryTargets(): Map<ServerId, PlexServerEntry> = plexServers.filterKeys { serverStatus[it] == false && it !in refused }
+    private fun offlineRetryTargets(): Map<ServerId, PlexServerEntry> =
+        plexServers.filterKeys { serverStatus[it] == false && it !in refused && isReChecked(it) }
 
     // Endpoint exhaustion: a content request failing everywhere does not prove the server is down. Debounce the burst,
-    // then confirm with the health probe before publishing offline.
+    // then confirm with the health probe before publishing offline. A server that stays down is checked again on the
+    // same path, after a minute of that less and less often: every probe may wake one that sleeps to save power.
     private fun onServerEndpointsExhausted(serverId: ServerId) {
-        if (serverId in endpointHealthChecks) return
+        if (!isReChecked(serverId) || clients[serverId]?.authenticationSessionId in endpointHealthChecks) return
+        val failed = failedReChecks[serverId] ?: 0
+        // A request failing on a server known to be down doesn't put its next check off.
+        if (failed > 0 && serverId in exhaustionDebounce) return
         exhaustionDebounce[serverId]?.cancel()
         exhaustionDebounce[serverId] = work.launch {
-            delay(EXHAUSTION_DEBOUNCE)
+            delay(if (failed < QUICK_RECHECKS) EXHAUSTION_DEBOUNCE else reCheckBackoff(failed - QUICK_RECHECKS + 1))
             exhaustionDebounce.remove(serverId)
             verifyFailedServer(serverId)
         }
     }
+
+    /**
+     * Only the servers of [ids] are checked again by themselves while they are offline (null: every one): in the
+     * background, those something still needs. A network change, a return to the app and Retry ask the others too.
+     */
+    fun setReCheckedServers(ids: Set<ServerId>?) {
+        reCheckedServers = ids
+        for (serverId in exhaustionDebounce.keys.filterNot(::isReChecked)) stopReChecks(serverId)
+        for (serverId in offlineServerIds) {
+            if (serverId !in refused && serverId !in exhaustionDebounce) onServerEndpointsExhausted(serverId)
+        }
+    }
+
+    private fun isReChecked(serverId: ServerId): Boolean = reCheckedServers?.contains(serverId) ?: true
+
+    private fun stopReChecks(serverId: ServerId) {
+        exhaustionDebounce.remove(serverId)?.cancel()
+        failedReChecks.remove(serverId)
+    }
+
+    private fun reCheckBackoff(attempt: Int): Duration =
+        Backoff.equalJitter(attempt, RECHECK_BASE_DELAY.inWholeMilliseconds, RECHECK_MAX_DELAY.inWholeMilliseconds).milliseconds
 
     // A refused request (401 or 403): the token or the account was revoked, or the request was one this account may not
     // make. The health probe tells them apart at once, so a revoked sign-in is published while the user is on the
@@ -1094,10 +1402,14 @@ class MultiServerManager(
 
     private suspend fun verifyFailedServer(serverId: ServerId) {
         val client = clients[serverId] ?: return
-        if (!endpointHealthChecks.add(serverId)) return
+        val session = client.authenticationSessionId
+        if (!endpointHealthChecks.add(session)) return
+        var reconnecting = true
         try {
+            val turn = startProbe(serverId)
             val health = client.checkHealth()
-            if (clients[serverId] !== client) return
+            if (!isCurrentSession(serverId, client, session) || !answerCounts(serverId, turn)) return
+            if (health == HealthStatus.OFFLINE) failedReChecks[serverId] = (failedReChecks[serverId] ?: 0) + 1
             if (client is MediaBrowserServerClient) mediaBrowserHealth[client.connection.id] = health
             applyHealth(serverId, health)
             if (health == HealthStatus.ONLINE) {
@@ -1110,12 +1422,14 @@ class MultiServerManager(
             val mediaBrowser = client as? MediaBrowserServerClient
             if (plexServer == null && mediaBrowser == null) return
             Log.i(TAG) { "Health probe confirmed $serverId offline, reconnecting" }
-            runServerTask(serverId) {
+            reconnecting = runServerTask(serverId) {
                 if (plexServer != null) reconnectServer(serverId, plexServer) else reconnectMediaBrowserServer(serverId, mediaBrowser!!)
-            }
+            } != null
         } finally {
-            endpointHealthChecks.remove(serverId)
+            endpointHealthChecks.remove(session)
         }
+        // Another task has the server: its end may schedule no check.
+        if (!reconnecting) onServerEndpointsExhausted(serverId)
     }
 
     // Removal and teardown.
@@ -1141,8 +1455,9 @@ class MultiServerManager(
     // Drops every registration under [serverId] and its pending timers; returns the client to close. In-flight tasks
     // keep their guards: they belong to the work that set them.
     private fun forgetServer(serverId: ServerId): MediaBackend? {
-        exhaustionDebounce.remove(serverId)?.cancel()
+        stopReChecks(serverId)
         stopRelayEscape(serverId)
+        (connects.remove(serverId) as? MediaBrowserProbe)?.job?.cancel()
         val client = clients.remove(serverId)
         activeMediaBrowser.remove(serverId)
         plexServers.remove(serverId)
@@ -1154,10 +1469,9 @@ class MultiServerManager(
         return client
     }
 
-    /** Disconnects every server now; the clients drain for 2 s in the background. */
+    /** Disconnects every server now and closes its clients ([closeLater]). */
     fun disconnectAll() {
-        val detached = detachAllClients()
-        scope.launch { closeAll(detached, 2.seconds) }
+        detachAllClients().forEach(::closeLater)
     }
 
     private fun detachAllClients(): Set<MediaBackend> {
@@ -1166,6 +1480,7 @@ class MultiServerManager(
         stopNetworkMonitoring()
         exhaustionDebounce.values.forEach { it.cancel() }
         exhaustionDebounce.clear()
+        failedReChecks.clear()
         relayEscapeTimers.values.forEach { it.cancel() }
         relayEscapeTimers.clear()
         relayEscapeAttempts.clear()
@@ -1173,6 +1488,7 @@ class MultiServerManager(
         offlineRetries = null
         activeHealthCheck = null
         activeReconnect = null
+        connects.clear()
         val detached = LinkedHashSet<MediaBackend>().apply {
             addAll(clients.values)
             addAll(mediaBrowserByScope.values)
@@ -1195,16 +1511,16 @@ class MultiServerManager(
 
     /**
      * The app's exit: completes the flows without a last snapshot (an empty one would flip the still-visible UI to
-     * offline), stops the manager's work, then drains every client for up to [drainTimeout].
+     * offline), stops the manager's work, then closes every client ([closeLater]) and waits for that.
      */
-    suspend fun shutdown(drainTimeout: Duration = 5.seconds) {
+    suspend fun shutdown() {
         closeFlows()
         val detached = detachAllClients()
         work.cancel()
-        closeAll(detached, drainTimeout)
+        detached.map(::closeLater).joinAll()
     }
 
-    /** Disconnects every server (the clients drain in the background), stops the manager's work, completes the flows. */
+    /** Disconnects every server, stops the manager's work, completes the flows. */
     fun dispose() {
         disconnectAll()
         closeFlows()
@@ -1220,22 +1536,16 @@ class MultiServerManager(
         statusEvents.emit(LinkedHashMap(serverStatus))
     }
 
-    private fun closeLater(client: MediaBackend) {
-        scope.launch { closeClient(client) }
-    }
+    /**
+     * Waits for what still uses a removed server's client before it closes: the last reports of playbacks that ended
+     * (a switch to a profile without that server stops the video as it removes the server).
+     */
+    var beforeClose: suspend () -> Unit = {}
 
-    private suspend fun closeClient(client: MediaBackend, drainTimeout: Duration = 2.seconds) {
-        try {
-            client.closeGracefully(drainTimeout)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, e) { "Closing the client of ${client.serverId} failed" }
-        }
-    }
-
-    private suspend fun closeAll(detached: Collection<MediaBackend>, drainTimeout: Duration) = coroutineScope {
-        for (client in detached) launch { closeClient(client, drainTimeout) }
+    /** Closes [client] once [beforeClose] returns, so that a playback's last report still goes out. */
+    private fun closeLater(client: MediaBackend): Job = scope.launch {
+        beforeClose()
+        client.close()
     }
 
     private data class PlexAccountRef(val id: String, val user: PlexTvUser)
@@ -1244,9 +1554,16 @@ class MultiServerManager(
         val RESUME_PROBE_COOLDOWN_MOBILE: Duration = 10.seconds
         val RESUME_PROBE_COOLDOWN_DESKTOP: Duration = 2.minutes
 
+        /** How long a bind waits for one server's connect. */
+        private val PER_SERVER_CONNECT = 6500.milliseconds
         private val RELAY_ESCAPE_BASE_DELAY = 30.seconds
         private val RELAY_ESCAPE_MAX_DELAY = 2.minutes
         private val EXHAUSTION_DEBOUNCE = 5.seconds
+
+        /** Re-checks [EXHAUSTION_DEBOUNCE] apart before they slow down: about a minute, as long as a restart takes. */
+        private const val QUICK_RECHECKS = 12
+        private val RECHECK_BASE_DELAY = 10.seconds
+        private val RECHECK_MAX_DELAY = 2.minutes
         private val RECONNECT_TIMEOUT = 15.seconds
         private val OFFLINE_RETRY_DELAYS = listOf(2.seconds, 4.seconds, 8.seconds, 15.seconds, 30.seconds)
         private val PLEX_SERVER_LIST_REFRESH_INTERVAL = 30.seconds

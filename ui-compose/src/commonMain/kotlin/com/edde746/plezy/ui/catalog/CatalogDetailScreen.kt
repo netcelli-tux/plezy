@@ -52,6 +52,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import com.edde746.plezy.app.AppSession
 import com.edde746.plezy.catalog.CatalogCastMember
 import com.edde746.plezy.catalog.CatalogItem
+import com.edde746.plezy.catalog.toMediaItems
 import com.edde746.plezy.image.Artwork
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.browse.HubIcon
@@ -113,16 +116,26 @@ import com.edde746.plezy.ui.components.PlezySurface
 import com.edde746.plezy.ui.components.RowGroup
 import com.edde746.plezy.ui.components.SectionTitle
 import com.edde746.plezy.ui.components.ShelfRow
+import com.edde746.plezy.ui.components.TextSheet
 import com.edde746.plezy.ui.components.TimedToast
 import com.edde746.plezy.ui.components.fadeStops
+import com.edde746.plezy.ui.components.heroScrimStops
+import com.edde746.plezy.ui.components.NarrowHero
+import com.edde746.plezy.ui.components.rising
 import dev.edde746.focus.FocusInto
+import dev.edde746.focus.LocalFocusVisibility
+import dev.edde746.focus.FocusMemory
+import dev.edde746.focus.RestoreFocus
 import dev.edde746.focus.focusRing
+import dev.edde746.focus.rememberFocus
+import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.image.LogoRecolour
 import com.edde746.plezy.ui.image.RemoteImage
 import com.edde746.plezy.ui.libraries.libraryIcon
 import com.edde746.plezy.ui.navigation.NavigationBackdrop
 import com.edde746.plezy.ui.navigation.ScrollEdgeScrim
+import com.edde746.plezy.ui.navigation.UnderStatusBar
 import com.edde746.plezy.ui.navigation.statusBarOverlap
 import com.edde746.plezy.ui.probe.layoutProbe
 import com.edde746.plezy.ui.ratings.BackendLogo
@@ -130,6 +143,10 @@ import com.edde746.plezy.ui.ratings.RatingLogo
 import com.edde746.plezy.ui.theme.LocalAppearance
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
 import com.edde746.plezy.ui.theme.PlezyColors
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import com.edde746.plezy.ui.focus.PageHead
+import com.edde746.plezy.ui.focus.PageHeadSpec
 import kotlin.time.Clock
 
 /** What the catalog detail screen asks of its store and the app. */
@@ -176,7 +193,14 @@ fun CatalogDetailScreen(app: AppSession, route: Route.CatalogDetail, modifier: M
             back = if (tv) null else ({ app.navigator.back() }),
         )
     }
-    CatalogDetailContent(state, intents, modifier)
+    val menu = remember { CatalogMenuState() }
+    var message by remember { mutableStateOf<String?>(null) }
+    CatalogMenuHost(menu, actions, onMessage = { message = it }, modifier) {
+        CatalogDetailContent(state, intents, menu = menu)
+        message?.let { text ->
+            TimedToast(text, "catalogDetail.menuMessage", onShown = { message = null }, Modifier.align(Alignment.BottomCenter).padding(bottom = LocalPlezyDimens.current.sectionSpacing))
+        }
+    }
 }
 
 /**
@@ -187,41 +211,82 @@ fun CatalogDetailScreen(app: AppSession, route: Route.CatalogDetail, modifier: M
  * actions — Watchlist, Request, Watch trailer, focus starting on the first —, the stats as badges, the overview folded
  * until opened), then the library availability, More like this, the related titles, the cast, the ratings and the
  * Information (facts, recommenders, schedule, crew, tags with "Show spoiler tags", the outbound links). The D-pad
- * walks them in that order. Until the detail has [settled][CatalogDetailUiState.settled] only the backdrop and the title
+ * walks them in that order; focus on anything down to the library availability brings the page as near its top as shows
+ * it ([HeadedColumn]). Until the detail has [settled][CatalogDetailUiState.settled] only the backdrop and the title
  * show: the lines, the actions and the sections come in together, at their place, so nothing that showed moves. The
- * store's one-off message shows at the foot. Harness names: `catalogDetail.*`.
+ * store's one-off message shows at the foot. A long press on a card of More like this opens its [menu]. Harness names:
+ * `catalogDetail.*`.
  */
 @Composable
-fun CatalogDetailContent(state: CatalogDetailUiState, intents: CatalogDetailIntents, modifier: Modifier = Modifier) {
+fun CatalogDetailContent(state: CatalogDetailUiState, intents: CatalogDetailIntents, modifier: Modifier = Modifier, menu: CatalogMenuState = remember { CatalogMenuState() }) {
     val firstAction = remember { FocusRequester() }
+    val memory = rememberFocusMemory()
     val tv = LocalAppearance.current.tv
     Box(modifier.fillMaxSize().layoutProbe("catalogDetail", reportsFocus = false)) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (tv || maxWidth >= WideLayoutWidth) {
-                WidePage(state, intents, firstAction, maxWidth, maxHeight)
+                WidePage(state, intents, menu, memory, firstAction, maxWidth, maxHeight)
+                BackButton(intents, memory)
             } else {
-                NarrowPage(state, intents, firstAction, maxWidth, maxHeight)
+                // The picture reaches up under the status bar; the page keeps its place below it.
+                val width = maxWidth
+                val height = maxHeight
+                UnderStatusBar {
+                    Box(Modifier.fillMaxSize()) {
+                        NarrowPage(state, intents, menu, memory, firstAction, width, height)
+                        BackButton(intents, memory, IconButtonStyle.OVER_HERO)
+                    }
+                }
             }
-        }
-        intents.back?.let { back ->
-            PlezyIconButton(
-                PlezyIcons.ArrowBack,
-                T.nav.back,
-                back,
-                Modifier.padding(start = 12.dp, top = statusBarOverlap + 8.dp).layoutProbe("catalogDetail.back"),
-                style = IconButtonStyle.TONAL,
-            )
         }
         state.message?.let { text ->
             TimedToast(text, "catalogDetail.message", onShown = intents.messageShown, Modifier.align(Alignment.BottomCenter).padding(bottom = LocalPlezyDimens.current.sectionSpacing))
         }
     }
-    // Focus starts on the first action that takes a press, and moves on to it again when Request turns into a state
-    // (Requested, after the sheet sent one): never left on a status label. Until the actions are in, the page holds it,
-    // so it never drops into the navigation meanwhile.
-    val pressable = state.hasActions && (state.watchlist != null || state.request?.enabled == true || state.hasTrailer)
-    FocusInto(firstAction, state.request?.enabled, ready = pressable)
+    // Focus starts on the first action that takes a press, else on the first library copy, and moves on to it again when
+    // Request turns into a state (Requested, after the sheet sent one): never left on a status label. Until one is in,
+    // the page holds it, so it never drops into the navigation meanwhile. A page come back to has it where it was left.
+    val opening = remember { memory.lastFocused == null }
+    val requestAtFirst = remember { state.request?.enabled }
+    val toFirst = opening || state.request?.enabled != requestAtFirst
+    RestoreFocus(memory, ready = !opening && state.settled, fallback = state.firstControl)
+    FocusInto(firstAction, state.request?.enabled, ready = toFirst && state.firstControl != null)
 }
+
+/** Back over the page's top, below the status bar, in [style]. */
+@Composable
+private fun BackButton(intents: CatalogDetailIntents, memory: FocusMemory, style: IconButtonStyle = IconButtonStyle.TONAL) {
+    val back = intents.back ?: return
+    PlezyIconButton(
+        PlezyIcons.ArrowBack,
+        T.common.back,
+        back,
+        Modifier.padding(start = 12.dp, top = statusBarOverlap + 8.dp).control(memory, "catalogDetail.back"),
+        style = style,
+    )
+}
+
+/** A control's place in the page's focus [memory], under its harness name [probe]. */
+private fun Modifier.control(memory: FocusMemory, probe: String): Modifier = rememberFocus(memory, probe).layoutProbe(probe)
+
+/** The key of the control focus starts on: the first action that takes a press, else the first library copy. */
+private val CatalogDetailUiState.firstControl: String?
+    get() = when {
+        !actionTakesPress -> (library as? CatalogLibrarySection.Copies)?.copies?.firstOrNull()?.takeIf { settled }?.let(::copyKey)
+        watchlist != null -> WATCHLIST_PROBE
+        request?.enabled == true -> REQUEST_PROBE
+        else -> TRAILER_PROBE
+    }
+
+private fun copyKey(copy: CatalogLibraryCopy) = "copy/${copy.key}"
+
+private const val WATCHLIST_PROBE = "catalogDetail.watchlist"
+private const val REQUEST_PROBE = "catalogDetail.request"
+private const val TRAILER_PROBE = "catalogDetail.trailer"
+
+/** An action of the row takes a press (a status label doesn't). */
+private val CatalogDetailUiState.actionTakesPress: Boolean
+    get() = hasActions && (watchlist != null || request?.enabled == true || hasTrailer)
 
 /** Windows at least this wide put the details in a column over a full-screen backdrop. */
 private val WideLayoutWidth = 840.dp
@@ -233,38 +298,61 @@ private val InfoMaxWidth = 560.dp
 private val BackButtonSpace = 68.dp
 
 /**
- * Phones and narrow windows: one column. The backdrop across the top (about 16:10, never most of a landscape window),
- * its picture fading into the page's colour behind the title, which sits centred over its bottom.
+ * Phones and narrow windows: one column. The backdrop across the top, its picture fading into the page's colour behind
+ * the title, which sits centred where an iPhone has it ([NarrowHero]).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun NarrowPage(state: CatalogDetailUiState, intents: CatalogDetailIntents, firstAction: FocusRequester, width: Dp, height: Dp) {
+private fun NarrowPage(state: CatalogDetailUiState, intents: CatalogDetailIntents, menu: CatalogMenuState, memory: FocusMemory, firstAction: FocusRequester, width: Dp, height: Dp) {
     val dimens = LocalPlezyDimens.current
-    val heroHeight = minOf(width * 0.62f, height * 0.6f, 420.dp)
     val backdrop = state.item.backdropFor(with(LocalDensity.current) { width.roundToPx() })
-    val titleTop = if (backdrop != null) (heroHeight - NarrowTitleHeight).coerceAtLeast(BackButtonSpace + statusBarOverlap) else BackButtonSpace + statusBarOverlap
+    // Under the status bar ([statusBarOverlap]) the page keeps its place below it, the picture reaching up behind it.
+    val overlap = statusBarOverlap
+    val place = NarrowHero(width, height, overlap, BackButtonSpace, hasPicture = backdrop != null)
+    val head = place.head
+    val slotFoot = place.slotFoot
+    // Behind the title: a logo from its box's top to the line under it; a name (also one standing in for a logo that
+    // failed, on the slot's foot) from its top to its first line's foot.
+    var logoFailed by remember(state.item.logoUrl) { mutableStateOf(false) }
+    var nameHeight by remember { mutableIntStateOf(0) }
+    val hasLogo = Artwork.fixed(state.item.logoUrl) != null
+    val logo = hasLogo && !logoFailed
+    val line = with(LocalDensity.current) { MaterialTheme.typography.headlineMedium.lineHeight.toDp() }
+    val nameTop = if (!hasLogo) head else slotFoot - with(LocalDensity.current) { nameHeight.toDp() }.coerceAtLeast(line)
+    val titleTop = if (logo) slotFoot - place.logoHeight else nameTop
+    val titleFoot = if (logo) slotFoot + 14.dp else nameTop + line
     val scroll = rememberScrollState()
-    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = dimens.sectionSpacing * 2)) {
-        Box(Modifier.fillMaxWidth()) {
-            if (backdrop != null) NarrowBackdrop(backdrop, Modifier.fillMaxWidth().height(heroHeight + PictureUnderText))
-            Column(Modifier.fillMaxWidth().padding(top = titleTop).padding(horizontal = dimens.screenPadding)) {
-                Headline(state, intents, firstAction, centred = true, titleHeight = NarrowTitleHeight)
+    HeadedColumn(
+        scroll,
+        LocalBringIntoViewSpec.current,
+        head = {
+            Box(Modifier.fillMaxWidth()) {
+                if (backdrop != null) NarrowBackdrop(backdrop, logo, titleTop, titleFoot, Modifier.fillMaxWidth().height(place.picture))
+                Column(Modifier.fillMaxWidth().padding(top = head).padding(horizontal = dimens.screenPadding)) {
+                    Headline(
+                        state, intents, memory, firstAction, centred = true, titleHeight = place.logoHeight, slot = place.slot,
+                        nameModifier = Modifier.onSizeChanged { nameHeight = it.height }, onLogo = { logoFailed = !it },
+                    )
+                }
             }
-        }
-        if (state.settled) Body(state, intents, width, Modifier.padding(top = dimens.sectionSpacing))
+            if (state.settled) LibraryInHead(state, intents, memory, firstAction)
+        },
+    ) {
+        if (state.settled) Body(state, intents, menu, memory, width, Modifier.padding(top = dimens.sectionSpacing))
     }
     // The back button over the page: the column's top edge under it once the column has left its top.
-    ScrollEdgeScrim({ scroll.canScrollBackward }, BackButtonSpace + statusBarOverlap)
+    ScrollEdgeScrim({ scroll.canScrollBackward }, BackButtonSpace + overlap)
 }
 
 /**
  * Wide windows and TV: the backdrop behind the whole screen, near the page's colour under the details column and
  * clearing past it, fading into the page at the bottom; the details in a column at the start (at most [InfoMaxWidth]),
- * starting under the picture's top third. Focus landing on what is in view leaves the page where it is
- * ([StayInViewSpec]): the first action taking focus as the page settles never scrolls it.
+ * starting under the picture's top third. Focus landing on what is in view below the head leaves the page where it is
+ * ([StayInViewSpec]).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun WidePage(state: CatalogDetailUiState, intents: CatalogDetailIntents, firstAction: FocusRequester, width: Dp, height: Dp) {
+private fun WidePage(state: CatalogDetailUiState, intents: CatalogDetailIntents, menu: CatalogMenuState, memory: FocusMemory, firstAction: FocusRequester, width: Dp, height: Dp) {
     val dimens = LocalPlezyDimens.current
     val reach = dimens.focusReach
     val infoWidth = (width - dimens.screenPadding * 2).coerceAtMost(InfoMaxWidth)
@@ -274,47 +362,79 @@ private fun WidePage(state: CatalogDetailUiState, intents: CatalogDetailIntents,
     val stayInView = remember(platformScroll) { StayInViewSpec(platformScroll) }
     Box(Modifier.fillMaxSize()) {
         WideBackdrop(backdrop, dimens.screenPadding + infoWidth, softEdge = (width * 0.25f).coerceIn(200.dp, 400.dp), Modifier.fillMaxSize())
-        CompositionLocalProvider(LocalBringIntoViewSpec provides stayInView) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scroll)
-                    .padding(top = (height * 0.3f).coerceAtLeast(BackButtonSpace + statusBarOverlap), bottom = dimens.sectionSpacing * 2),
-            ) {
+        HeadedColumn(
+            scroll,
+            stayInView,
+            top = (height * 0.3f).coerceAtLeast(BackButtonSpace + statusBarOverlap),
+            head = {
                 Column(Modifier.padding(start = dimens.screenPadding - reach).width(infoWidth + reach * 2).padding(horizontal = reach)) {
-                    Headline(state, intents, firstAction, centred = false, titleHeight = WideTitleHeight)
+                    Headline(state, intents, memory, firstAction, centred = false, titleHeight = WideTitleHeight)
                 }
-                if (state.settled) Body(state, intents, width, Modifier.padding(top = dimens.sectionSpacing))
-            }
+                if (state.settled) LibraryInHead(state, intents, memory, firstAction)
+            },
+        ) {
+            if (state.settled) Body(state, intents, menu, memory, width, Modifier.padding(top = dimens.sectionSpacing))
         }
         // TV has no back button over the page.
         if (intents.back != null) ScrollEdgeScrim({ scroll.canScrollBackward }, BackButtonSpace + statusBarOverlap)
     }
 }
 
-/** The narrow page's title box: a logo centred in it. */
-private val NarrowTitleHeight = 120.dp
+/**
+ * The page's column, [top] clear over it: its [head] (the headline and where the title is in the libraries, where the
+ * topmost control is, whichever that is) over the [rest]. Focus in the head brings the page as near its top as shows
+ * what has it ([PageHeadSpec]); anything else comes into view as [scrolling] brings it.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HeadedColumn(
+    scroll: ScrollState,
+    scrolling: BringIntoViewSpec,
+    top: Dp = 0.dp,
+    head: @Composable ColumnScope.() -> Unit,
+    rest: @Composable ColumnScope.() -> Unit,
+) {
+    var headHeight by remember { mutableIntStateOf(0) }
+    val topPx = with(LocalDensity.current) { top.roundToPx() }
+    val focus = LocalFocusVisibility.current
+    val spec = remember(scroll, scrolling, topPx, focus) { PageHeadSpec(scrolling, focus) { PageHead(scroll.value.toFloat(), (topPx + headHeight).toFloat()) } }
+    CompositionLocalProvider(LocalBringIntoViewSpec provides spec) {
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(top = top, bottom = LocalPlezyDimens.current.sectionSpacing * 2)) {
+            // [spec] is the column's alone: a row in it scrolls sideways.
+            CompositionLocalProvider(LocalBringIntoViewSpec provides scrolling) {
+                Column(Modifier.fillMaxWidth().onSizeChanged { headHeight = it.height }, content = head)
+                rest()
+            }
+        }
+    }
+}
+
+/** Where the title is in the libraries ([Library]), under the headline: the head's last part. */
+@Composable
+private fun LibraryInHead(state: CatalogDetailUiState, intents: CatalogDetailIntents, memory: FocusMemory, firstAction: FocusRequester) {
+    if (state.library == CatalogLibrarySection.SaidByStatus) return
+    val dimens = LocalPlezyDimens.current
+    Box(Modifier.padding(horizontal = dimens.screenPadding).padding(top = dimens.sectionSpacing)) {
+        Library(state.library, memory, firstAction.takeUnless { state.actionTakesPress }, intents.openCopy)
+    }
+}
 
 /** The wide page's title box. */
 private val WideTitleHeight = 140.dp
 
-/** The narrow page's picture reaches this far under the title box, behind the meta line. */
-private val PictureUnderText = 34.dp
-
 /**
- * Narrow windows: the backdrop, a light scrim at its top (behind the back button and the status bar), clear through
- * the middle, fading into the page's colour towards its bottom, where the title sits. Harness name
- * `catalogDetail.backdrop`.
+ * Narrow windows: the backdrop, dimmed towards the page's colour under the status bar and behind the title, from
+ * [titleTop] to [titleFoot] ([heroScrimStops]), where the title sits. Harness name `catalogDetail.backdrop`.
  */
 @Composable
-private fun NarrowBackdrop(url: String, modifier: Modifier) {
+private fun NarrowBackdrop(url: String, logo: Boolean, titleTop: Dp, titleFoot: Dp, modifier: Modifier) {
     val page = MaterialTheme.colorScheme.background
+    val statusBar = statusBarOverlap
     NavigationBackdrop(modifier.layoutProbe("catalogDetail.backdrop", reportsFocus = false)) {
         RemoteImage(url, contentDescription = null, modifier = Modifier.matchParentSize())
         Box(
             Modifier.matchParentSize().drawWithCache {
-                val stops = fadeStops(page, 0f, 0.25f, from = 0.45f, to = 0f) + fadeStops(page, 0.45f, 1f, from = 0f, to = 1f)
-                val brush = Brush.verticalGradient(*stops)
+                val brush = Brush.verticalGradient(*heroScrimStops(page, size.height, statusBar.toPx(), titleTop.toPx(), titleFoot.toPx(), logo))
                 onDrawBehind { drawRect(brush) }
             },
         )
@@ -355,15 +475,25 @@ private const val COLUMN_SCRIM = 0.86f
 
 /**
  * The title, the lines under it and the actions; [centred] on narrow windows. The title fills a box [titleHeight] tall
- * ([TitleArt]); the actions follow ([CatalogActions]), then the stats as badges and the overview, folded until opened.
+ * ([TitleArt]; with a [slot], a logo stands on its foot); the actions follow ([CatalogActions]), then the stats as badges and the overview, folded until opened.
  * Until the detail has settled the title shows alone.
  */
 @Composable
-private fun Headline(state: CatalogDetailUiState, intents: CatalogDetailIntents, firstAction: FocusRequester, centred: Boolean, titleHeight: Dp) {
+private fun Headline(
+    state: CatalogDetailUiState,
+    intents: CatalogDetailIntents,
+    memory: FocusMemory,
+    firstAction: FocusRequester,
+    centred: Boolean,
+    titleHeight: Dp,
+    slot: Dp? = null,
+    nameModifier: Modifier = Modifier,
+    onLogo: (Boolean) -> Unit = {},
+) {
     val alignment = if (centred) Alignment.CenterHorizontally else Alignment.Start
     val textAlign = if (centred) TextAlign.Center else TextAlign.Start
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = alignment) {
-        TitleArt(state, centred, titleHeight)
+        TitleArt(state, centred, titleHeight, slot, nameModifier, onLogo)
         if (!state.settled) return@Column
         val muted = PlezyColors.TextMuted
         if (state.tagline != null || state.metaLine != null || state.genres != null) {
@@ -373,18 +503,20 @@ private fun Headline(state: CatalogDetailUiState, intents: CatalogDetailIntents,
                 state.genres?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted, textAlign = textAlign) }
             }
         }
-        if (state.hasActions) CatalogActions(state, intents, firstAction, centred)
+        if (state.hasActions) CatalogActions(state, intents, memory, firstAction, centred)
         if (state.stats.isNotEmpty()) Badges(state.stats, centred, Modifier.layoutProbe("catalogDetail.stats", reportsFocus = false))
-        state.overview?.let { FoldedText(it, OVERVIEW_LINES, "catalogDetail.overview", textAlign) }
+        state.overview?.let { FoldedText(state.title, it, OVERVIEW_LINES, "catalogDetail.overview", memory, textAlign) }
     }
 }
 
 /**
- * The title's art: its clear logo fitted in the box (recoloured towards the theme's text on a light theme,
- * [LogoRecolour.TITLE]), or the name where there is none or it fails to load.
+ * The title's art: its clear logo fitted in the box [height] tall (recoloured towards the theme's text on a light theme,
+ * [LogoRecolour.TITLE]), or the name where there is none or it fails to load; [onLogo] hears whether it loaded. With a
+ * [slot] (narrow windows, [NarrowHero]) the logo's place is that tall, the logo standing on its foot and reaching up out
+ * of it; a name standing in for it stands there too. [nameModifier] goes to the name.
  */
 @Composable
-private fun TitleArt(state: CatalogDetailUiState, centred: Boolean, height: Dp) {
+private fun TitleArt(state: CatalogDetailUiState, centred: Boolean, height: Dp, slot: Dp?, nameModifier: Modifier, onLogo: (Boolean) -> Unit) {
     val name = @Composable {
         Text(
             state.title,
@@ -392,7 +524,7 @@ private fun TitleArt(state: CatalogDetailUiState, centred: Boolean, height: Dp) 
             textAlign = if (centred) TextAlign.Center else TextAlign.Start,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.layoutProbe("catalogDetail.title"),
+            modifier = nameModifier.layoutProbe("catalogDetail.title"),
         )
     }
     val logo = Artwork.fixed(state.item.logoUrl)
@@ -401,15 +533,19 @@ private fun TitleArt(state: CatalogDetailUiState, centred: Boolean, height: Dp) 
         return
     }
     val align = if (centred) Alignment.BottomCenter else Alignment.BottomStart
-    RemoteImage(
-        logo,
-        contentDescription = state.title,
-        modifier = Modifier.fillMaxWidth(if (centred) 0.8f else 1f).widthIn(max = InfoMaxWidth).height(height).layoutProbe("catalogDetail.logo"),
-        contentScale = ContentScale.Fit,
-        alignment = align,
-        logo = LogoRecolour.TITLE,
-        error = { Box(Modifier.fillMaxSize(), contentAlignment = align) { name() } },
-    )
+    Box(if (slot != null) Modifier.fillMaxWidth().height(slot) else Modifier, contentAlignment = align) {
+        RemoteImage(
+            logo,
+            contentDescription = state.title,
+            modifier = Modifier.then(if (slot != null) Modifier.rising(height) else Modifier)
+                .fillMaxWidth(if (centred) 0.8f else 1f).widthIn(max = InfoMaxWidth).height(height).layoutProbe("catalogDetail.logo"),
+            contentScale = ContentScale.Fit,
+            alignment = align,
+            logo = LogoRecolour.TITLE,
+            onResult = { _, loaded -> onLogo(loaded) },
+            error = { Box(Modifier.fillMaxSize(), contentAlignment = align) { name() } },
+        )
+    }
 }
 
 /**
@@ -421,16 +557,16 @@ private fun TitleArt(state: CatalogDetailUiState, centred: Boolean, height: Dp) 
  * that takes a press. Harness name `catalogDetail.actions`.
  */
 @Composable
-private fun CatalogActions(state: CatalogDetailUiState, intents: CatalogDetailIntents, first: FocusRequester, centred: Boolean) {
+private fun CatalogActions(state: CatalogDetailUiState, intents: CatalogDetailIntents, memory: FocusMemory, first: FocusRequester, centred: Boolean) {
     class Pill(val action: RowAction, val enabled: Boolean = true, val widthOf: List<String> = emptyList(), val busy: Boolean = false)
     val pills = buildList {
-        state.watchlist?.let { add(Pill(RowAction(if (it.onWatchlist == true) PlezyIcons.Bookmark else PlezyIcons.BookmarkBorder, it.label, "catalogDetail.watchlist", onClick = intents.toggleWatchlist), busy = it.busy)) }
-        state.request?.let { add(Pill(RowAction(requestIcon(it.blocked), it.label, "catalogDetail.request", onClick = intents.request), it.enabled, it.states.map(CatalogRequestAction::label))) }
+        state.watchlist?.let { add(Pill(RowAction(if (it.onWatchlist == true) PlezyIcons.Bookmark else PlezyIcons.BookmarkBorder, it.label, WATCHLIST_PROBE, onClick = intents.toggleWatchlist), busy = it.busy)) }
+        state.request?.let { add(Pill(RowAction(requestIcon(it.blocked), it.label, REQUEST_PROBE, onClick = intents.request), it.enabled, it.states.map(CatalogRequestAction::label))) }
     }
     val firstPill = pills.indexOfFirst { it.enabled }
     // With no pill that takes a press, focus starts on Watch trailer.
     val trailer = if (state.hasTrailer) {
-        RowAction(PlezyIcons.Trailer, T.explore.detail.watchTrailer, "catalogDetail.trailer", if (firstPill < 0) Modifier.focusRequester(first) else Modifier, onClick = intents.playTrailer)
+        RowAction(PlezyIcons.Trailer, T.explore.detail.watchTrailer, TRAILER_PROBE, (if (firstPill < 0) Modifier.focusRequester(first) else Modifier).rememberFocus(memory, TRAILER_PROBE), onClick = intents.playTrailer)
     } else {
         null
     }
@@ -446,7 +582,7 @@ private fun CatalogActions(state: CatalogDetailUiState, intents: CatalogDetailIn
                     PlezyButton(
                         action.label,
                         action.onClick,
-                        action.modifier.then(if (index == firstPill) Modifier.focusRequester(first) else Modifier).layoutProbe(action.probe),
+                        action.modifier.then(if (index == firstPill) Modifier.focusRequester(first) else Modifier).control(memory, action.probe),
                         style = style,
                         icon = action.icon,
                         busy = pill.busy,
@@ -501,25 +637,22 @@ private fun requestIcon(blocked: SeerrBlock?): ImageVector = when (blocked) {
     null -> PlezyIcons.Add
     SeerrBlock.AVAILABLE, SeerrBlock.PARTIALLY_AVAILABLE -> PlezyIcons.CheckCircle
     SeerrBlock.PROCESSING, SeerrBlock.REQUESTED -> PlezyIcons.Schedule
+    SeerrBlock.FAILED -> PlezyIcons.ErrorOutline
     SeerrBlock.BLOCKLISTED -> PlezyIcons.Block
 }
 
-/**
- * Below the headline: the library availability, More like this, the related titles, the cast, the ratings and the
- * Information.
- */
+/** Below the head: More like this, the related titles, the cast, the ratings and the Information. */
 @Composable
-private fun Body(state: CatalogDetailUiState, intents: CatalogDetailIntents, width: Dp, modifier: Modifier) {
+private fun Body(state: CatalogDetailUiState, intents: CatalogDetailIntents, menu: CatalogMenuState, memory: FocusMemory, width: Dp, modifier: Modifier) {
     val dimens = LocalPlezyDimens.current
     val padded = Modifier.padding(horizontal = dimens.screenPadding)
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(dimens.sectionSpacing)) {
-        if (state.library != CatalogLibrarySection.SaidByStatus) Box(padded) { Library(state.library, intents.openCopy) }
-        if (state.related.isNotEmpty()) Related(state, intents.openItem)
-        if (state.relations.isNotEmpty()) Section(T.explore.detail.relatedTitles, padded) { Relations(state.relations, width, intents.openItem) }
-        if (state.cast.isNotEmpty()) Section(state.castTitle, padded) { Cast(state, intents.openPerson) }
+        if (state.related.isNotEmpty()) Related(state, menu, memory, intents.openItem)
+        if (state.relations.isNotEmpty()) Section(T.explore.detail.relatedTitles, padded) { Relations(state.relations, memory, width - dimens.screenPadding * 2, intents.openItem) }
+        if (state.cast.isNotEmpty()) Section(state.castTitle, padded) { Cast(state, memory, intents.openPerson) }
         val ratings = remember(state.ratings, state.communityRatings) { ratingChips(withCommunityRatings(state.ratings, state.communityRatings)) }
         if (ratings.isNotEmpty()) Section(T.explore.detail.ratings, padded) { RatingBadges(ratings) }
-        Information(state, intents, padded)
+        Information(state, intents, memory, padded)
     }
 }
 
@@ -530,11 +663,11 @@ private fun Body(state: CatalogDetailUiState, intents: CatalogDetailIntents, wid
  * reaches the foot of a page whose information holds nothing that takes a press.
  */
 @Composable
-private fun Information(state: CatalogDetailUiState, intents: CatalogDetailIntents, modifier: Modifier) {
+private fun Information(state: CatalogDetailUiState, intents: CatalogDetailIntents, memory: FocusMemory, modifier: Modifier) {
     Column(modifier.layoutProbe("catalogDetail.information", reportsFocus = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        state.background?.let { InformationRow(T.explore.detail.background) { FoldedText(it, OVERVIEW_LINES, "catalogDetail.background", TextAlign.Start) } }
+        state.background?.let { InformationRow(T.explore.detail.background) { FoldedText(T.explore.detail.background, it, OVERVIEW_LINES, "catalogDetail.background", memory, TextAlign.Start, stop = true) } }
         if (state.facts.isNotEmpty() || state.recommenders.isNotEmpty() || state.schedule.isNotEmpty() || state.crew.isNotEmpty()) {
-            FactsStop {
+            FactsStop(memory) {
                 for (fact in state.facts) InformationRow(fact.label) { Text(fact.value, style = MaterialTheme.typography.bodyMedium) }
                 for (recommender in state.recommenders) {
                     InformationRow(recommender.text) { recommender.note?.let { Text(it, style = MaterialTheme.typography.bodyMedium) } }
@@ -548,13 +681,13 @@ private fun Information(state: CatalogDetailUiState, intents: CatalogDetailInten
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (tags.visible.isNotEmpty()) Badges(tags.visible, centred = false)
                     if (tags.canRevealSpoilers) {
-                        PlezyButton(T.explore.detail.revealSpoilerTags, intents.revealSpoilerTags, Modifier.layoutProbe("catalogDetail.revealSpoilers"), icon = PlezyIcons.Visibility)
+                        PlezyButton(T.explore.detail.revealSpoilerTags, intents.revealSpoilerTags, Modifier.control(memory, "catalogDetail.revealSpoilers"), icon = PlezyIcons.Visibility)
                     }
                 }
             }
         }
-        if (state.watchOnLinks.isNotEmpty()) InformationRow(T.explore.detail.watchOn) { Links(state.watchOnLinks, intents.openLink) }
-        if (state.links.isNotEmpty()) InformationRow(T.explore.detail.links) { Links(state.links, intents.openLink) }
+        if (state.watchOnLinks.isNotEmpty()) InformationRow(T.explore.detail.watchOn) { Links(state.watchOnLinks, memory, intents.openLink) }
+        if (state.links.isNotEmpty()) InformationRow(T.explore.detail.links) { Links(state.links, memory, intents.openLink) }
     }
 }
 
@@ -573,24 +706,27 @@ private fun InformationRow(label: String, value: @Composable () -> Unit) {
  * sections'. Left and Right stay on it; Up and Down leave it. Harness name `catalogDetail.facts`.
  */
 @Composable
-private fun FactsStop(content: @Composable ColumnScope.() -> Unit) {
-    val keys = LocalInputModeManager.current.inputMode != InputMode.Touch
+private fun FactsStop(memory: FocusMemory, content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
             .bleed(FactsInset)
-            .layoutProbe("catalogDetail.facts")
-            .focusRing(RoundedCornerShape(12.dp))
-            .focusProperties {
-                left = FocusRequester.Cancel
-                right = FocusRequester.Cancel
-            }
-            .focusable(enabled = keys)
+            .control(memory, "catalogDetail.facts")
+            .readingStop()
             .padding(horizontal = FactsInset, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
     )
 }
+
+/** A focus stop for the keyboard and the remote that takes no press: the page scrolls to it. */
+@Composable
+private fun Modifier.readingStop(): Modifier = focusRing(RoundedCornerShape(12.dp))
+    .focusProperties {
+        left = FocusRequester.Cancel
+        right = FocusRequester.Cancel
+    }
+    .focusable(enabled = LocalInputModeManager.current.inputMode != InputMode.Touch)
 
 /** The facts' ring's room past their words, outside the column the sections line up in. */
 private val FactsInset = 12.dp
@@ -648,28 +784,36 @@ private val RatingMark = 14.dp
 private const val OVERVIEW_LINES = 4
 
 /**
- * Text folded to [lines] lines; a press (Select, a tap, a click) unfolds it or folds it again. It is a stop for the
- * remote either way, so a long overview can be read. Its inset lies outside the column: the words line up with the
- * title above.
+ * Text folded to [lines] lines; one that fits them is plain text and takes no focus, unless it is a [stop] for the
+ * keyboard and the remote (the background, at the foot of a page that may hold nothing else to scroll to). A press
+ * (Select, a tap, a click) unfolds a longer one or folds it again; on TV it opens it whole in a sheet titled [title]
+ * instead, as a page can't scroll through text taller than the screen. Its inset lies outside the column: the words
+ * line up with the title above.
  */
 @Composable
-private fun FoldedText(text: String, lines: Int, probe: String, textAlign: TextAlign) {
-    var open by remember { mutableStateOf(false) }
-    PlezySurface(
-        onClick = { open = !open },
-        modifier = Modifier.fillMaxWidth().bleed(FoldedTextInset).layoutProbe(probe),
-        color = Color.Transparent,
-        grows = false,
-    ) {
+private fun FoldedText(title: String, text: String, lines: Int, probe: String, memory: FocusMemory, textAlign: TextAlign, stop: Boolean = false) {
+    val tv = LocalAppearance.current.tv
+    var open by remember(text) { mutableStateOf(false) }
+    var overflows by remember(text) { mutableStateOf(false) }
+    val unfolded = open && !tv
+    val modifier = Modifier.fillMaxWidth().bleed(FoldedTextInset).control(memory, probe)
+    val words = @Composable {
         Text(
             text,
             Modifier.padding(FoldedTextInset),
             style = MaterialTheme.typography.bodyLarge,
             textAlign = textAlign,
-            maxLines = if (open) Int.MAX_VALUE else lines,
+            maxLines = if (unfolded) Int.MAX_VALUE else lines,
             overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!unfolded) overflows = it.hasVisualOverflow },
         )
     }
+    if (overflows) {
+        PlezySurface(onClick = { open = !open }, modifier = modifier, color = Color.Transparent, grows = false) { words() }
+    } else {
+        Box(if (stop) modifier.readingStop() else modifier) { words() }
+    }
+    if (tv && open) TextSheet(title, text, probe) { open = false }
 }
 
 /** The folded text's room around its words inside its press highlight. */
@@ -685,20 +829,20 @@ private fun gridColumns(width: Dp, count: Int): Int {
 }
 
 @Composable
-private fun Links(links: List<CatalogDetailLink>, open: (String) -> Unit) {
+private fun Links(links: List<CatalogDetailLink>, memory: FocusMemory, open: (String) -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (link in links) PlezyButton(link.label, { open(link.url) }, icon = PlezyIcons.OpenInNew, style = ButtonStyle.SECONDARY)
+        for (link in links) PlezyButton(link.label, { open(link.url) }, Modifier.rememberFocus(memory, "link/${link.url}"), icon = PlezyIcons.OpenInNew, style = ButtonStyle.SECONDARY)
     }
 }
 
 /**
  * Where the title is in the libraries: checking, not there, couldn't check, or the copies ([onOpen] opens one), each
- * with its library's kind icon and its server software's mark. Not shown where the Available status says it
- * ([CatalogLibrarySection.SaidByStatus]).
+ * with its library's kind icon and its server software's mark, the first taking [first]. Not shown where the Available
+ * status says it ([CatalogLibrarySection.SaidByStatus]).
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun Library(section: CatalogLibrarySection, onOpen: (CatalogLibraryCopy) -> Unit) {
+private fun Library(section: CatalogLibrarySection, memory: FocusMemory, first: FocusRequester?, onOpen: (CatalogLibraryCopy) -> Unit) {
     val muted = PlezyColors.TextMuted
     Box(Modifier.layoutProbe("catalogDetail.library", reportsFocus = false)) {
         when (section) {
@@ -719,7 +863,7 @@ private fun Library(section: CatalogLibrarySection, onOpen: (CatalogLibraryCopy)
                             GroupRow(
                                 copy.title,
                                 onClick = { onOpen(copy) },
-                                Modifier.layoutProbe("catalogDetail.copy.$index"),
+                                (if (index == 0 && first != null) Modifier.focusRequester(first) else Modifier).rememberFocus(memory, copyKey(copy)).layoutProbe("catalogDetail.copy.$index"),
                                 subtitle = copy.subtitle,
                                 icon = libraryIcon(copy.libraryKind),
                                 trailing = { BackendLogo(copy.backend, Modifier.layoutProbe("catalogDetail.copy.$index.server", reportsFocus = false), size = 20.dp, tint = PlezyColors.MutedContent) },
@@ -748,15 +892,17 @@ private fun Note(text: String, icon: androidx.compose.ui.graphics.vector.ImageVe
  * ([CatalogDetailUiState.personRoute]: a Seerr title's) is a button that opens it; the others take no press.
  */
 @Composable
-private fun Cast(state: CatalogDetailUiState, openPerson: (Route.SeerrPerson) -> Unit) {
+private fun Cast(state: CatalogDetailUiState, memory: FocusMemory, openPerson: (Route.SeerrPerson) -> Unit) {
     ShelfRow(
         title = state.castTitle,
-        items = state.cast,
-        key = { "${it.name}/${it.secondary}" },
+        items = state.cast.indices.toList(),
+        // By place: two characters can share a name and a role.
+        key = { it },
         header = {},
         contentPadding = PaddingValues(vertical = 4.dp),
         spacing = 12.dp,
-    ) { index, member ->
+    ) { _, index ->
+        val member = state.cast[index]
         val interactions = remember { MutableInteractionSource() }
         val focused by interactions.collectIsFocusedAsState()
         // Focusable for the D-pad and keys only: on a touch screen, focus handed back to the page (a sheet over it
@@ -766,7 +912,7 @@ private fun Cast(state: CatalogDetailUiState, openPerson: (Route.SeerrPerson) ->
         Column(
             Modifier
                 .width(96.dp)
-                .layoutProbe("catalogDetail.cast.$index")
+                .control(memory, "catalogDetail.cast.$index")
                 .semantics(mergeDescendants = true) {}
                 .then(
                     if (person != null) {
@@ -793,13 +939,13 @@ private fun Cast(state: CatalogDetailUiState, openPerson: (Route.SeerrPerson) ->
 
 /** Franchise relations as tiles (small poster, how it relates, `title • year`), in columns as the facts are. */
 @Composable
-private fun Relations(relations: List<CatalogRelationEntry>, width: Dp, open: (CatalogItem) -> Unit) {
-    val columns = gridColumns(width - 48.dp, relations.size)
-    val tileWidth = (width - 48.dp - 12.dp * (columns - 1)) / columns
+private fun Relations(relations: List<CatalogRelationEntry>, memory: FocusMemory, width: Dp, open: (CatalogItem) -> Unit) {
+    val columns = gridColumns(width, relations.size)
+    val tileWidth = (width - 12.dp * (columns - 1)) / columns
     val posterPx = with(LocalDensity.current) { 40.dp.roundToPx() }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        for (relation in relations) {
-            PlezySurface(onClick = { open(relation.item) }, modifier = Modifier.width(tileWidth), shape = MaterialTheme.shapes.medium, grows = false) {
+        relations.forEachIndexed { index, relation ->
+            PlezySurface(onClick = { open(relation.item) }, modifier = Modifier.width(tileWidth).rememberFocus(memory, "relation/$index"), shape = MaterialTheme.shapes.medium, grows = false) {
                 Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     RemoteImage(
                         relation.item.posterFor(posterPx),
@@ -821,11 +967,11 @@ private fun Relations(relations: List<CatalogRelationEntry>, width: Dp, open: (C
     }
 }
 
-/** More like this: the related titles as a shelf of catalog cards. */
+/** More like this: the related titles as a shelf of catalog cards, a long press opening a card's [menu]. */
 @Composable
-private fun Related(state: CatalogDetailUiState, open: (CatalogItem) -> Unit) {
+private fun Related(state: CatalogDetailUiState, menu: CatalogMenuState, memory: FocusMemory, open: (CatalogItem) -> Unit) {
     val posterPx = with(LocalDensity.current) { 200.dp.roundToPx() }
-    val items = remember(state.related) { state.related.map { it.toMediaItem() } }
+    val items = remember(state.related) { state.related.toMediaItems() }
     val hub = remember(items, posterPx) {
         val now = Clock.System.now()
         HubUi(
@@ -836,5 +982,11 @@ private fun Related(state: CatalogDetailUiState, open: (CatalogItem) -> Unit) {
             icon = HubIcon.THUMB_UP,
         )
     }
-    HubRow(hub, LocalAppearance.current, onCardClick = { card -> items.catalogItemOf(card.id)?.let(open) })
+    HubRow(
+        hub,
+        LocalAppearance.current,
+        cardModifier = { Modifier.rememberFocus(memory, "related/${it.id}").then(menu.cardModifier(it.id)) },
+        onCardClick = { card -> items.catalogItemOf(card.id)?.let(open) },
+        onCardLongClick = { card -> items.catalogItemOf(card.id)?.let { menu.open(it, card.id) } },
+    )
 }

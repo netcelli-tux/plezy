@@ -15,13 +15,13 @@ struct AddProfileScreen: View {
 
     var body: some View {
         if let model {
-            let state = model.state.state
+            let state = model.state.now
             let store = model.store
             let profiles = T.shared.profiles
             // The name's error: said by VoiceOver as it shows, and the field's hint while it does.
             let nameError = state.nameRequired ? T.shared.addServer.required : nil
             Form {
-                Section(profiles.profileNameLabel) {
+                Section {
                     StoreText(value: state.name, send: { store.setName(text: $0) }) { text in
                         TextField(profiles.profileNameLabel, text: text, prompt: Text(profiles.profileNameHint))
                             .labelsHidden()
@@ -35,11 +35,13 @@ struct AddProfileScreen: View {
                     if let nameError {
                         Text(nameError).font(.footnote).foregroundStyle(Palette.error).announcing(nameError)
                     }
+                } header: {
+                    SettingsSectionHeader(profiles.profileNameLabel)
                 }
                 Section {
                     PinRow(pinSet: state.pinSet, focus: $focus, set: { pinAsked = true; store.setPin() }, clear: store.clearPin)
                 } header: {
-                    Text(profiles.pinProtectionOptional)
+                    SettingsSectionHeader(profiles.pinProtectionOptional)
                 } footer: {
                     Text(profiles.pinExplain)
                 }
@@ -54,6 +56,7 @@ struct AddProfileScreen: View {
             }
             .settingsForm()
             .pinFocus($focus, asked: pinAsked, pinSet: state.pinSet)
+            .settingsSidePane()
             .pageTitle(profiles.newProfile)
             .toast(state.message, id: "addprofile.message") { store.messageShown() }
             .accessibilityElement(children: .contain)
@@ -93,12 +96,18 @@ private struct PinRow: View {
     let set: () -> Void
     let clear: () -> Void
 
+    /// Opens the pad, the name's field left first: what is typed before the pad takes the keys would go on into the name.
+    private func open() {
+        if focus.wrappedValue == .name { focus.wrappedValue = nil }
+        set()
+    }
+
     var body: some View {
         let profiles = T.shared.profiles
         if pinSet {
             LabeledContent {
                 HStack(spacing: 12) {
-                    Button(profiles.changePin, action: set)
+                    Button(profiles.changePin, action: open)
                         .focused(focus, equals: .pin)
                         .accessibilityIdentifier("profile.pin.change")
                     Button(role: destructiveRole(pill: true), action: clear) { Text(profiles.removePin).destructiveLabel(pill: true) }
@@ -114,7 +123,7 @@ private struct PinRow: View {
             }
 
         } else {
-            Button(action: set) {
+            Button(action: open) {
                 Label(profiles.setPin, systemImage: "lock")
             }
             .formRowButtonStyle()
@@ -124,10 +133,10 @@ private struct PinRow: View {
     }
 }
 
-/// A profile's detail (`ProfileDetailStore`): its name (a local one's editable, saved on Return), its PIN (a Plex Home
-/// user's managed on plex.tv: the note alone), its connections with their menus (Make default, Edit, Remove; the Plex
-/// Home account's Sign out), Add, and a local profile's Delete profile. On Apple TV focus comes back to the PIN row
-/// once its pad or Remove has been used (`pinFocus`).
+/// A profile's detail (`ProfileDetailStore`): its name (a local one's editable, saved on Return or by the Save that shows
+/// under it once it is another), its PIN (a Plex Home user's managed on plex.tv: the note alone), its connections with
+/// their menus (Make default, Edit, Remove; the Plex Home account's Sign out), Add, and a local profile's Delete
+/// profile. On Apple TV focus comes back to the PIN row once its pad or Remove has been used (`pinFocus`).
 struct ProfileDetailScreen: View {
     @State private var model: StoreModel<ProfileDetailStore, ProfileDetailUiState>?
     @FocusState private var focus: ProfileFormFocus?
@@ -139,16 +148,18 @@ struct ProfileDetailScreen: View {
 
     var body: some View {
         if let model {
-            let state = model.state.state
+            let state = model.state.now
             let store = model.store
             let profiles = T.shared.profiles
             Form {
+                #if !os(tvOS)
                 Section {
                     ProfileAvatar(name: state.title, url: state.avatarUrl, size: 96)
                         .frame(maxWidth: .infinity)
                 }
                 .listRowBackground(Color.clear)
-                Section(profiles.profileNameLabel) {
+                #endif
+                Section {
                     if state.local {
                         StoreText(value: state.name, send: { store.setName(text: $0) }) { text in
                             TextField(profiles.profileNameLabel, text: text, prompt: Text(profiles.profileNameHint))
@@ -159,11 +170,19 @@ struct ProfileDetailScreen: View {
                                 .focused($focus, equals: .name)
                                 .formFieldRow()
                         }
+                        let name = state.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !name.isEmpty, name != state.title {
+                            Button(T.shared.common.save) { store.saveName() }
+                                .formRowButtonStyle()
+                                .accessibilityIdentifier("profile.name.save")
+                        }
                     } else {
                         Text(state.name)
                     }
+                } header: {
+                    SettingsSectionHeader(profiles.profileNameLabel)
                 }
-                Section(profiles.pinProtectionLabel) {
+                Section {
                     if let note = state.pinNote {
                         Text(note).mutedForeground()
                     } else {
@@ -174,8 +193,10 @@ struct ProfileDetailScreen: View {
                             clear: { pinAsked = true; store.clearPin() }
                         )
                     }
+                } header: {
+                    SettingsSectionHeader(profiles.pinProtectionLabel)
                 }
-                Section(profiles.connectionsLabel) {
+                Section {
                     if state.connections.isEmpty {
                         Text(profiles.noConnectionsHint).mutedForeground()
                     }
@@ -187,6 +208,8 @@ struct ProfileDetailScreen: View {
                     }
                     .formRowButtonStyle()
                     .accessibilityIdentifier("profile.add")
+                } header: {
+                    SettingsSectionHeader(profiles.connectionsLabel)
                 }
                 if state.local {
                     Section {
@@ -198,6 +221,7 @@ struct ProfileDetailScreen: View {
             }
             .settingsForm()
             .pinFocus($focus, asked: pinAsked, pinSet: state.pinSet)
+            .settingsSidePane { ProfileAvatar(name: state.title, url: state.avatarUrl, size: 300) }
             .pageTitle(state.title)
             .confirmation(
                 state.confirm?.dialog,

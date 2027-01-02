@@ -455,7 +455,7 @@ class JellyfinBrowseTest {
 
     @Test
     fun fetchLibraryFoldersSplitsFolderAndMediaQueriesAndOrdersFoldersFirst() = runTest {
-        val (browse, core) = browse()
+        val (browse, _) = browse()
         val all = listOf(
             """{"Id":"track-z","Type":"Audio","Name":"Z Track","IsFolder":false}""" to false,
             """{"Id":"series-a","Type":"Series","Name":"A Show","IsFolder":true}""" to false,
@@ -488,13 +488,6 @@ class JellyfinBrowseTest {
         assertEquals(listOf("folder-z", "series-a", "movie-m", "track-z"), items.map { it.id })
         assertEquals(MediaKind.FOLDER, items.first().kind)
         assertEquals(MediaKind.SHOW, items[1].kind)
-
-        val cached = assertNotNull(server.store.get(core.cacheServerId, "/Items?ParentId=lib-1&Recursive=false&userId=user-1"))
-        assertEquals(4, cached.int("TotalRecordCount"))
-        core.offlineMode = true
-        server.requests.clear()
-        assertEquals(items.map { it.id }, browse.fetchLibraryFolders("lib-1").map { it.id })
-        assertTrue(server.requests.isEmpty())
     }
 
     @Test
@@ -578,6 +571,18 @@ class JellyfinBrowseTest {
     }
 
     @Test
+    fun severalItemsComeFromOneRequest() = runTest {
+        val (browse, _) = browse()
+        server.handler = { FakeResponse(200, """{"Items":[{"Id":"b","Name":"B","Type":"Audio"},{"Id":"a","Name":"A","Type":"Audio"}]}""") }
+
+        assertEquals(listOf("b", "a"), browse.fetchItems(listOf("a", "b")).map { it.id })
+        val request = server.requests.single()
+        assertEquals("/Items", request.path)
+        assertEquals("a,b", request.query["Ids"])
+        assertEquals(JellyfinCore.DETAIL_FIELDS, request.query["Fields"])
+    }
+
+    @Test
     fun twoPartMovieStoppedInTheSecondPartResumesThereOnTheWholeMovie() = runTest {
         val (browse, _) = browse()
         server.handler = { req ->
@@ -628,6 +633,7 @@ class JellyfinBrowseTest {
 
         server.handler = { throw IOException("connection reset") }
         assertEquals("Cached", browse.fetchItem("item-1")?.title)
+        assertFailsWith<MediaServerHttpException> { browse.fetchItem("item-1", cached = false) }
 
         server.handler = { FakeResponse(500, "boom") }
         assertEquals(500, assertFailsWith<MediaServerHttpException> { browse.fetchItem("item-1") }.statusCode)
@@ -635,19 +641,6 @@ class JellyfinBrowseTest {
         server.handler = { throw IOException("connection reset") }
         val error = assertFailsWith<MediaServerHttpException> { browse.fetchItem("uncached") }
         assertEquals(MediaServerHttpErrorType.CONNECTION_ERROR, error.type)
-    }
-
-    @Test
-    fun offlineFetchItemReadsTheCacheOnly() = runTest {
-        val (browse, core) = browse()
-        server.handler = { FakeResponse(200, """{"Id":"item-1","Type":"Movie","Name":"Online"}""") }
-        browse.fetchItem("item-1")
-        server.requests.clear()
-        core.offlineMode = true
-
-        assertEquals("Online", browse.fetchItem("item-1")?.title)
-        assertNull(browse.fetchItem("never-fetched"))
-        assertTrue(server.requests.isEmpty())
     }
 
     @Test
@@ -859,8 +852,7 @@ class JellyfinBrowseTest {
         assertFalse(call.isCompleted)
         writeGate.complete(Unit)
         call.await()
-        core.offlineMode = true
-        assertEquals("Movie 1", browse.fetchItem("movie-1")?.title)
+        assertEquals("Movie 1", server.store.get(core.cacheServerId, "/Users/user-1/Items/movie-1")?.str("Name"))
     }
 
     @Test
@@ -881,8 +873,7 @@ class JellyfinBrowseTest {
         firstWrite.complete(Unit)
         awaitAll(first, second)
 
-        core.offlineMode = true
-        assertEquals("New", browse.fetchItem("movie-1")?.title)
+        assertEquals("New", server.store.get(core.cacheServerId, "/Users/user-1/Items/movie-1")?.str("Name"))
     }
 
     @Test
@@ -914,8 +905,8 @@ class JellyfinBrowseTest {
     // Children.
 
     @Test
-    fun fetchChildrenReturnsAndCachesASeriesSeasons() = runTest {
-        val (browse, core) = browse()
+    fun fetchChildrenReturnsASeriesSeasons() = runTest {
+        val (browse, _) = browse()
         server.handler = { req ->
             if (req.path == "/Shows/show-1/Seasons") page(listOf("""{"Id":"season-1","Type":"Season","Name":"Season 1","IndexNumber":1}""")) else notFound
         }
@@ -925,21 +916,24 @@ class JellyfinBrowseTest {
         assertEquals(listOf("season-1"), seasons.map { it.id })
         val req = server.requests.single()
         assertEquals(
-            mapOf("userId" to "user-1", "Fields" to JellyfinCore.BROWSE_FIELDS, "EnableImageTypes" to "Primary,Backdrop,Logo", "ImageTypeLimit" to "3"),
+            mapOf("userId" to "user-1", "IsMissing" to "false", "Fields" to JellyfinCore.BROWSE_FIELDS, "EnableImageTypes" to "Primary,Backdrop,Logo", "ImageTypeLimit" to "3"),
             req.query,
         )
-        assertNotNull(server.store.get(core.cacheServerId, "/Shows/show-1/Seasons?userId=user-1"))
-
-        core.offlineMode = true
-        server.requests.clear()
-        assertEquals(listOf("season-1"), browse.fetchChildren("show-1").map { it.id })
-        assertEquals(1, browse.fetchChildrenPage("show-1").totalCount)
-        assertTrue(server.requests.isEmpty())
     }
 
     @Test
-    fun fetchChildrenWalksDirectChildrenPagesInEpisodeOrderAndCachesThem() = runTest {
-        val (browse, core) = browse()
+    fun aSeriesWithOnlyMissingSeasonsHasNone() = runTest {
+        val (browse, _) = browse()
+        val missing = page(listOf("""{"Id":"season-1","Type":"Season","Name":"Season 1","IndexNumber":1,"LocationType":"Virtual"}"""))
+        server.handler = { req -> if (req.query["IsMissing"] == "false") page(emptyList()) else missing }
+
+        assertTrue(browse.fetchChildren("show-1").isEmpty())
+        assertTrue(browse.fetchChildrenPage("show-1").items.isEmpty())
+    }
+
+    @Test
+    fun fetchChildrenWalksDirectChildrenPagesInEpisodeOrder() = runTest {
+        val (browse, _) = browse()
         server.handler = { req ->
             if (req.path == "/Shows/season-1/Seasons") {
                 page(emptyList())
@@ -961,14 +955,6 @@ class JellyfinBrowseTest {
             assertEquals("ParentIndexNumber,IndexNumber,SortName", req.query["SortBy"])
             assertEquals("Ascending,Ascending,Ascending", req.query["SortOrder"])
         }
-        val cached = assertNotNull(server.store.get(core.cacheServerId, "/Items?ParentId=season-1&userId=user-1"))
-        assertEquals(501, cached.int("TotalRecordCount"))
-
-        core.offlineMode = true
-        val offlinePage = browse.fetchChildrenPage("season-1", start = 500, size = 10)
-        assertEquals(listOf("episode-500"), offlinePage.items.map { it.id })
-        assertEquals(501, offlinePage.totalCount)
-        assertEquals(500, offlinePage.offset)
     }
 
     @Test
@@ -977,7 +963,7 @@ class JellyfinBrowseTest {
         server.handler = { FakeResponse(500, "boom") }
 
         assertFailsWith<MediaServerHttpException> { browse.fetchChildren("parent") }
-        assertEquals(listOf("/Shows/parent/Seasons", "/Items"), server.requests.map { it.path })
+        assertEquals(listOf("/Shows/parent/Seasons", "/Items"), server.calls.map { it.path })
     }
 
     @Test
@@ -987,16 +973,6 @@ class JellyfinBrowseTest {
 
         assertTrue(browse.fetchChildren("parent").isEmpty())
         assertEquals("/Items", server.requests.last().path)
-    }
-
-    @Test
-    fun offlineChildrenWithoutACachedListAreEmpty() = runTest {
-        val (browse, core) = browse()
-        core.offlineMode = true
-
-        assertTrue(browse.fetchChildren("parent").isEmpty())
-        assertEquals(0, browse.fetchChildrenPage("parent").totalCount)
-        assertTrue(server.requests.isEmpty())
     }
 
     @Test
@@ -1029,6 +1005,7 @@ class JellyfinBrowseTest {
         assertEquals("20", seasons["StartIndex"])
         assertEquals("10", seasons["Limit"])
         assertEquals("true", seasons["EnableTotalRecordCount"])
+        assertEquals("false", seasons["IsMissing"])
         val query = server.requests.single { it.path == "/Items" }.query
         assertEquals("season-1", query["ParentId"])
         assertEquals("20", query["StartIndex"])
@@ -1107,6 +1084,7 @@ class JellyfinBrowseTest {
                 "Limit" to "10",
                 "Fields" to JellyfinCore.EPISODE_ROW_FIELDS,
                 "ExcludeLocationTypes" to "Virtual",
+                "CollapseBoxSetItems" to "false",
                 "EnableImageTypes" to "Primary,Backdrop,Logo",
                 "ImageTypeLimit" to "3",
             ),
@@ -1131,6 +1109,17 @@ class JellyfinBrowseTest {
         assertEquals("artist-1", retry["AlbumArtistIds"])
         assertFalse("ParentId" in retry)
         assertEquals("Audio", retry["IncludeItemTypes"])
+    }
+
+    @Test
+    fun fetchPlayableDescendantsOfAnArtistOnlyOnOthersAlbumsAreTheirTracks() = runTest {
+        val (browse, _) = browse()
+        server.handler = { req ->
+            if ("ContributingArtistIds" in req.query) page(listOf("""{"Id":"track-1","Type":"Audio","Name":"Track"}"""), total = 1) else empty
+        }
+
+        assertEquals(listOf("track-1"), browse.fetchPlayableDescendants("artist-1").map { it.id })
+        assertEquals("artist-1", server.requests.last().query["ContributingArtistIds"])
     }
 
     @Test
@@ -1306,18 +1295,9 @@ class JellyfinBrowseTest {
                 "/Items/item-1/LocalTrailers",
                 "/Items/item-1/SpecialFeatures",
             ),
-            server.requests.map { it.path }.toSet(),
+            server.calls.map { it.path }.toSet(),
         )
         assertTrue(server.requests.all { it.method == "GET" && it.body.isEmpty() })
-    }
-
-    @Test
-    fun offlineExtrasAreEmptyWithoutARequest() = runTest {
-        val (browse, core) = browse()
-        core.offlineMode = true
-
-        assertTrue(browse.fetchExtras("item-1").isEmpty())
-        assertTrue(server.requests.isEmpty())
     }
 
     @Test
@@ -1378,14 +1358,10 @@ class JellyfinBrowseTest {
 
     @Test
     fun fetchPersonDetailsLeavesOutWhatThePersonDoesNotFillIn() = runTest {
-        val (browse, core) = browse()
+        val (browse, _) = browse()
         server.handler = { FakeResponse(200, """{"Id":"person-1","Name":"Tom Hanks","Type":"Person","Overview":"","ProductionLocations":[]}""") }
 
         assertTrue(browse.fetchPersonDetails("person-1").isEmpty)
-
-        core.offlineMode = true
-        assertTrue(browse.fetchPersonDetails("person-1").isEmpty)
-        assertEquals(1, server.requests.size)
     }
 
     @Test

@@ -13,11 +13,14 @@ import java.util.concurrent.Executors
  * one's ([opened]); its release ([released]) clears it too and leaves the player disposed. Only allowlisted values
  * are stored ([Snapshot.of]). Writes go to one background thread, in call order, for every engine of the process.
  */
-class PlaybackDiagnostics(context: Context, private val player: String) {
+class PlaybackDiagnostics(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private var normalization = false
     private var downmix = false
     private var last: Snapshot? = null
+
+    /** The state [last] was made of. */
+    private var seen: EngineState? = null
     private var playing = false
 
     /** A file opens: the last playback's values go, and the engine is this one. */
@@ -25,7 +28,8 @@ class PlaybackDiagnostics(context: Context, private val player: String) {
     fun opened() {
         playing = true
         last = null
-        write { clearPlayback().putString(KEY_UI_STATE, UI_PLAYER).putString(KEY_PLAYER, player) }
+        seen = null
+        write { clearPlayback().putString(KEY_UI_STATE, UI_PLAYER).putString(KEY_PLAYER, PLAYER_MPV) }
     }
 
     /** The audio's loudness normalization and its mix down to stereo, as the engine applies them. */
@@ -40,6 +44,10 @@ class PlaybackDiagnostics(context: Context, private val player: String) {
     @Synchronized
     fun update(state: EngineState) {
         if (!playing || !state.loaded) return
+        // The engine reports several times a second, nearly always another position alone.
+        val before = seen
+        if (before != null && state.audio == before.audio && state.hwdec == before.hwdec && state.audioPassthrough == before.audioPassthrough) return
+        seen = state
         record(Snapshot.of(state, normalization, downmix))
     }
 
@@ -48,6 +56,7 @@ class PlaybackDiagnostics(context: Context, private val player: String) {
     fun released() {
         playing = false
         last = null
+        seen = null
         write { clearPlayback().putString(KEY_UI_STATE, UI_PLAYER_DISPOSED) }
     }
 
@@ -63,7 +72,7 @@ class PlaybackDiagnostics(context: Context, private val player: String) {
             putBoolean(KEY_DOWNMIX, snapshot.downmix)
             putBoolean(KEY_NORMALIZATION, snapshot.normalization)
             putString(KEY_UI_STATE, UI_PLAYER)
-            putString(KEY_PLAYER, player)
+            putString(KEY_PLAYER, PLAYER_MPV)
         }
     }
 

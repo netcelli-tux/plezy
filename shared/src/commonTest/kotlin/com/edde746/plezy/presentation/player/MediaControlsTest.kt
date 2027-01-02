@@ -5,7 +5,13 @@ import com.edde746.plezy.input.PlayerCommand
 import com.edde746.plezy.playback.session.LiveWindow
 import com.edde746.plezy.playback.session.NextEpisode
 import com.edde746.plezy.playback.session.QueueEntry
+import com.edde746.plezy.playback.session.ScriptedEngine
+import com.edde746.plezy.playback.session.UrlPlaybackSession
+import dev.edde746.mpv.engine.PlaybackOptions
+import dev.edde746.mpv.engine.SubtitleStyle
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -15,6 +21,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class MediaControlsTest {
@@ -86,6 +93,41 @@ class MediaControlsTest {
 
         player.engineState { it.copy(paused = false, eof = true) }
         assertEquals(NowPlayingStatus.STOPPED, last.status)
+    }
+
+    /** A URL opens as it was last asked to: the OS shows Play after a pause, so its focus and buttons follow the viewer. */
+    @Test
+    fun aUrlPausedWhileItOpensShowsPausedUntilItIsPlayedAgain() = runTest {
+        val engine = ScriptedEngine()
+        val options = CompletableDeferred<PlaybackOptions>()
+        val session = UrlPlaybackSession(engine, "https://media.example/a.mkv", options::await, flowOf(SubtitleStyle.DEFAULT), backgroundScope)
+        val config = PlayerConfig.defaults(InputProfile.TOUCH, doubleClickIntervalMillis = 300)
+        val store = PlayerStore(session.engine, session, FakeHost(), FakePreferences(PlayerChoices(), PictureChoices()), config, backgroundScope)
+        val host = RecordingHost()
+        val controls = MediaControls(store, session, host, backgroundScope, testScheduler.timeSource)
+        fun perform(command: MediaCommand) {
+            controls.perform(command)
+            runCurrent()
+        }
+        runCurrent()
+        assertTrue(host.shown.last().playing, "it plays once it opened")
+
+        perform(MediaCommand.Pause)
+        assertEquals(NowPlayingStatus.PAUSED, host.shown.last().status, "paused before the load")
+        options.complete(PlaybackOptions(hwdec = "auto", demuxerMaxBytes = 1, demuxerMaxBackBytes = 1, cacheAutomatic = false))
+        runCurrent()
+        assertEquals(1, engine.loads.size)
+        assertEquals(NowPlayingStatus.PAUSED, host.shown.last().status, "and while it loads")
+
+        perform(MediaCommand.Play)
+        assertTrue(host.shown.last().playing)
+        assertEquals(false, engine.pauses.last())
+        perform(MediaCommand.TogglePause)
+        assertEquals(NowPlayingStatus.PAUSED, host.shown.last().status)
+        perform(MediaCommand.TogglePause)
+        engine.open(600.0)
+        runCurrent()
+        assertEquals(NowPlayingStatus.PLAYING, host.shown.last().status)
     }
 
     @Test
@@ -171,6 +213,15 @@ class MediaControlsTest {
     }
 
     @Test
+    fun previousIsOfferedWhereTheShowMayHaveAnEarlierEpisode() = controlsTest {
+        player.playing(position = 2.0, duration = 600.0)
+        player.sessionInfo { it.copy(episode = true, nextEpisode = NextEpisode("Next", null), mayHaveEarlier = true) }
+        assertTrue(last.canSkipPrevious)
+        perform(MediaCommand.Previous)
+        assertEquals(1, player.session.previousEpisodes)
+    }
+
+    @Test
     fun aGuestsControlsOfferOnlyStop() = controlsTest {
         player.playing()
         player.sessionInfo { it.copy(episode = true, nextEpisode = NextEpisode("Next", null), hasPreviousEpisode = true) }
@@ -239,8 +290,30 @@ class MediaControlsTest {
         player.position(115.5)
         assertEquals(115.5, last.positionSeconds)
 
+        // Another, the engine reading on all the while and no position with it.
+        val stalled = host.shown.size
+        player.engineState { it.copy(cacheEndSeconds = 300.0) }
+        assertEquals(stalled, host.shown.size)
+        player.advance(2.seconds)
+        player.engineState { it.copy(cacheEndSeconds = 302.0) }
+        assertEquals(stalled + 1, host.shown.size)
+        assertEquals(115.5, last.positionSeconds)
+
         player.dispatch(PlayerCommand.SetSpeed(1.5))
         assertEquals(1.5, last.rate)
+    }
+
+    /** The skip buttons of a lock screen, a headset or picture in picture: quick presses are one seek, soon after the last. */
+    @Test
+    fun theSystemsSkipsSeekSoonAfterTheLastPress() = controlsTest {
+        player.playing(position = 100.0, duration = 600.0)
+        perform(MediaCommand.SeekBy(10.0))
+        player.advance(200.milliseconds)
+        perform(MediaCommand.SeekBy(10.0))
+        player.advance(200.milliseconds)
+        assertEquals(emptyList(), player.engine.seeks)
+        player.advance(100.milliseconds)
+        assertEquals(listOf(120.0), player.engine.seeks.map { it.first })
     }
 
     @Test
@@ -302,6 +375,22 @@ class MediaControlsTest {
         player.engineState { it.copy(paused = false) }
         perform(MediaCommand.Pause)
         assertEquals(2, host.userPauses, "the OS controls' Pause")
+    }
+
+    @Test
+    fun theOsControlsPauseLeavesHiddenControlsHiddenAndTheSystemsShowsThem() = controlsTest {
+        player.playing(position = 100.0, duration = 600.0)
+        for (pause in listOf(MediaCommand.Pause, MediaCommand.TogglePause)) {
+            dispatch(PlayerCommand.HideControls)
+            perform(pause)
+            assertTrue(player.state.paused, "$pause")
+            assertFalse(player.state.controlsVisible, "$pause")
+            assertEquals(true, player.state.transportFlash?.paused, "$pause")
+            perform(MediaCommand.Play)
+            assertFalse(player.state.controlsVisible)
+        }
+        perform(MediaCommand.SystemPause)
+        assertTrue(player.state.controlsVisible)
     }
 
     @Test

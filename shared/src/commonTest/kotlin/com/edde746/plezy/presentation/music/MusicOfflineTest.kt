@@ -6,6 +6,7 @@ import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaPlaylist
+import com.edde746.plezy.model.MediaRole
 import com.edde746.plezy.music.MusicPlayContext
 import com.edde746.plezy.music.MusicPlayContextKind
 import com.edde746.plezy.presentation.browse.LoadState
@@ -50,7 +51,8 @@ class MusicOfflineTest {
 
         override fun albumTracks(albumGlobalKey: String) = tracks.filter { musicGlobalKey(it.serverId!!, it.parentId!!) == albumGlobalKey }
 
-        override fun artistTracks(serverId: String, artistId: String) = tracks.filter { it.serverId == serverId && it.grandparentId == artistId }
+        override fun artistTracks(serverId: String, artistId: String) =
+            tracks.filter { it.serverId == serverId && (it.grandparentId == artistId || it.trackArtist?.id == artistId) }
 
         override fun artwork(item: MediaItem) = "/art/${item.id}.jpg"
 
@@ -134,10 +136,45 @@ class MusicOfflineTest {
     }
 
     @Test
+    fun offlineAPerformerOfACompilationHasItsDownloadedTracksUnderTheirName() =
+        test(offline = true, downloads = FakeMusicDownloads(listOf(sine[0].copy(trackArtist = MediaRole(id = "guest", tag = "Guest"))))) { h, _, _ ->
+            val store = h.screens.artist(Route.MusicArtist(SERVER, "guest"))
+            val state = store.state.value
+            assertEquals(LoadState.CONTENT, state.load)
+            assertEquals("Guest", state.header?.title)
+            val card = state.sections.single().cards.single()
+            assertEquals("Plezy Test Artist", card.caption)
+            assertEquals("artist_1", store.card(card.id)?.parentId, "the album stays its own artist's")
+            store.close()
+        }
+
+    @Test
     fun offlineAnAlbumWithNothingDownloadedIsEmpty() = test(offline = true) { h, _, _ ->
         val store = h.screens.album(Route.MusicAlbum(SERVER, "album_9"))
         assertEquals(LoadState.EMPTY, store.state.value.load)
         store.close()
+    }
+
+    @Test
+    fun `music pages opened before their server connects load as it does`() = test(downloads = FakeMusicDownloads()) { h, _, backend ->
+        backend.items = { id -> MediaItem(id = id, backend = BackendKind.PLEX, kind = if (id == "album_1") MediaKind.ALBUM else MediaKind.ARTIST, title = "Sine", serverId = SERVER) }
+        backend.albumTracks = { sine }
+        roadTrip(backend)
+        h.connected = false
+        val album = h.screens.album(Route.MusicAlbum(SERVER, "album_1"))
+        val artist = h.screens.artist(Route.MusicArtist(SERVER, "artist_1"))
+        val playlist = h.playlist()
+        assertEquals(listOf(LoadState.EMPTY, LoadState.EMPTY, LoadState.ERROR), listOf(album.state.value.load, artist.state.value.load, playlist.state.value.load))
+
+        h.connect()
+        assertEquals(LoadState.CONTENT, album.state.value.load)
+        assertFalse(album.state.value.offline)
+        assertEquals("Sine", artist.state.value.header?.title)
+        assertFalse(artist.state.value.offline)
+        assertEquals(LoadState.CONTENT, playlist.state.value.load)
+        album.close()
+        artist.close()
+        playlist.close()
     }
 
     @Test
@@ -274,6 +311,16 @@ class MusicOfflineTest {
         downloads.changes.value++
         assertEquals(listOf(DownloadMenuEntry.MANAGE_SYNC, DownloadMenuEntry.REMOVE_SYNC), store.state.value.downloads.map { it.entry })
         store.close()
+    }
+
+    @Test
+    fun `a track added to the queue offline plays from its download`() = runTest(UnconfinedTestDispatcher()) {
+        val offline = MutableStateFlow(true)
+        val h = MusicHarness(backgroundScope, offline = offline, downloads = FakeMusicDownloads())
+        h.screens.runMenuAction(musicTrack("a"), MusicMenuAction.ADD_TO_QUEUE)
+        offline.value = false
+        h.screens.runMenuAction(musicTrack("b"), MusicMenuAction.PLAY_NEXT)
+        assertEquals(listOf("end:[a] offline", "next:[b]"), h.playback.calls)
     }
 
     @Test

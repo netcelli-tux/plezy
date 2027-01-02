@@ -85,6 +85,11 @@ class StartupFailuresTest {
     }
 
     @Test
+    fun `a report names the version that failed`() {
+        assertEquals("2.26.0+160 (abc1234)", record().report().contexts["startup"]?.get("appVersion"))
+    }
+
+    @Test
     fun `a report the reporter did not take stays unreported for the next start`() = runTest {
         store.record(record())
         store.flush(optedIn = true, canEverReport = true) { false }
@@ -102,6 +107,15 @@ class StartupFailuresTest {
             assertFalse(sent)
             assertEquals(true, store.peek()?.reported)
         }
+    }
+
+    @Test
+    fun `a locked keyring is never sent`() = runTest {
+        store.record(record().copy(phase = StartupPhase.CREDENTIALS))
+        var sent = false
+        store.flush(optedIn = true, canEverReport = true) { sent = true; true }
+        assertFalse(sent)
+        assertEquals(StartupPhase.CREDENTIALS, store.peek()?.phase)
     }
 
     @Test

@@ -9,7 +9,7 @@ import com.edde746.plezy.model.MediaReviewsVisibility
 import com.edde746.plezy.model.SubtitleAccessibilityPreference
 import com.edde746.plezy.model.SubtitlePlaybackMode
 import com.edde746.plezy.model.WatchedIndicatorScope
-import com.edde746.plezy.plex.flexBoolOrNull
+import com.edde746.plezy.model.flexBoolOrNull
 import com.edde746.plezy.plex.flexInt
 import com.edde746.plezy.plex.stringOrNull
 import kotlinx.serialization.json.JsonArray
@@ -74,7 +74,6 @@ object PlexAccountPreferences {
                 AccountPreferenceKey.REMEMBER_AUDIO_SELECTIONS,
                 AccountPreferenceKey.REMEMBER_SUBTITLE_SELECTIONS,
                 AccountPreferenceKey.AUTO_PLAY_NEXT_EPISODE,
-                AccountPreferenceKey.DISPLAY_MISSING_EPISODES,
                 AccountPreferenceKey.HIDE_PLAYED_IN_LATEST,
                 AccountPreferenceKey.DISPLAY_COLLECTIONS_VIEW,
                 AccountPreferenceKey.REWATCHING_IN_NEXT_UP,

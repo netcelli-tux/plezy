@@ -16,15 +16,9 @@ import UIKit
 /// Continue Watching takes the server's latest as Home shows again, focus following its card on Apple TV.
 /// Shuffle on the Music library plays its tracks shuffled. On iPad a library picked in the sidebar shows at once.
 final class HomeLibrariesTests: PlezyUITestCase {
-    private func server() throws -> String {
-        try XCTUnwrap(
-            ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"].flatMap { $0.isEmpty ? nil : $0 },
-            "PLEZY_DEV_SERVER names the server"
-        )
-    }
 
     private func launch(_ destination: String, settings: [String] = []) throws {
-        launchDev(settings: settings, arguments: ["--dev-server", try server(), "--dev-open", destination])
+        launchDev(settings: settings, arguments: ["--dev-server", Self.testServer, "--dev-open", destination])
     }
 
     // MARK: - Home
@@ -39,9 +33,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         guard let first = focusedCard(within: 15) else { return fail("no card took focus as Home loaded") }
         XCTAssertTrue(element("hub.continue_watching").exists, "Continue Watching is the first row")
         let firstLabel = first.label
-        // Lets the shelves' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("home shelves")
+        shot("home shelves", settled: true)
         // Down from Continue Watching reaches the shortcuts' first chip (Watch Together), Up goes back; Menu
         // opens the sidebar on Home.
         XCUIRemote.shared.press(.down)
@@ -60,9 +52,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
             usleep(350_000)
         }
         if !focused(prefix: "home.library.0") { fail("Right along the shortcuts doesn't reach the first library's chip") }
-        // Lets the chip's focus lift finish before the shot.
-        sleep(1)
-        shot("home library chip")
+        shot("home library chip", settled: true)
         for _ in 0..<12 where !focused(prefix: firstChip) {
             XCUIRemote.shared.press(.left)
             // Paces the presses so the focus engine doesn't coalesce them.
@@ -77,20 +67,15 @@ final class HomeLibrariesTests: PlezyUITestCase {
         let continueWatching = require("hub.continue_watching", timeout: 30, "Continue Watching")
         XCTAssertTrue(app.staticTexts["Continue Watching"].exists, "Continue Watching's heading")
         let firstHub = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'hub.' AND NOT identifier BEGINSWITH 'hub.continue_watching' AND NOT identifier CONTAINS '.viewAll'")).firstMatch
-        if firstHub.exists(within: 30) {
-            XCTAssertLessThan(continueWatching.frame.minY, firstHub.frame.minY, "Continue Watching above the hubs")
-        }
-        // Lets the shelves' artwork load before the shot; nothing signals it.
-        sleep(4)
-        shot("home")
+        if !firstHub.exists(within: 30) { fail("Home shows no hub under Continue Watching") }
+        XCTAssertLessThan(continueWatching.frame.minY, firstHub.frame.minY, "Continue Watching above the hubs")
+        shot("home", settled: true)
         requireShortcutOrder()
         #endif
         openViewAll()
         XCTAssertTrue(anyCard.firstMatch.exists(within: 20), "the hub detail's items")
         XCTAssertTrue(element("hubDetail.sort").exists(within: 10), "the hub detail's sort")
-        // Lets the items' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("hub detail")
+        shot("hub detail", settled: true)
         #if os(tvOS)
         // Select on a library's chip opens that library in Libraries. Back on Home, Up to the shortcuts, then
         // along them.
@@ -108,16 +93,14 @@ final class HomeLibrariesTests: PlezyUITestCase {
         let name = chip.label
         XCUIRemote.shared.press(.select)
         requireLibrarySelected(name)
-        // Lets the library's artwork load before the shot; nothing signals it.
-        sleep(2)
-        shot("library from its chip")
+        shot("library from its chip", settled: true)
         #endif
     }
 
     /// Home whose server answers its sign-in and libraries but fails every Continue Watching and hub request says it
     /// could not load, with Retry, rather than show an empty Home; once the server answers, Retry brings the shelves.
     func testHomeWhoseServerFailsShowsItsErrorWithRetry() throws {
-        let spec = try server()
+        let spec = Self.testServer
         guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
             return fail("no proxy on the loopback in front of \(spec)")
         }
@@ -165,15 +148,13 @@ final class HomeLibrariesTests: PlezyUITestCase {
         // Resume, Latest and the library rows all carry "Items" in their paths; sign-in and UserViews don't.
         proxy.respondNotFound(pathContaining: "Items")
         proxy.respondNotFound(pathContaining: "/Shows/NextUp")
-        launchDev(arguments: ["--dev-server", try server(), "--dev-server", proxy.server(for: second), "--dev-open", "home"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-server", proxy.server(for: second), "--dev-open", "home"])
         require("home.screen", timeout: 60, "Home")
         let notice = require("home.failedServers", timeout: 60, "the failed server's notice")
         let firstHub = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'hub.' AND NOT identifier BEGINSWITH 'hub.continue_watching' AND NOT identifier CONTAINS '.viewAll'")).firstMatch
         XCTAssertTrue(firstHub.exists, "the hubs show with the notice")
         XCTAssertLessThan(notice.frame.maxY, firstHub.frame.minY, "the notice above the hubs")
-        // Lets the shelves' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("home with a failed server")
+        shot("home with a failed server", settled: true)
         proxy.clearRules()
         let retry = require("home.failedServers.retry", "the notice's Retry")
         #if os(tvOS)
@@ -189,7 +170,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
     /// A hub's View all shows its spinner alone until its items are in (the test's proxy holds them), then its
     /// grid.
     func testViewAllShowsASpinnerUntilItsItems() throws {
-        let spec = try server()
+        let spec = Self.testServer
         guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
             return fail("no proxy on the loopback in front of \(spec)")
         }
@@ -216,14 +197,99 @@ final class HomeLibrariesTests: PlezyUITestCase {
         proxy.release()
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the items once they are in")
         XCTAssertFalse(element("hubDetail.loading").exists, "the spinner gone with the grid shown")
-        // Lets the items' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("view all loaded")
+        shot("view all loaded", settled: true)
     }
+
+    /// A Recently Added's View all goes on page by page as its end comes into view: with pages of 20 (the test's proxy asks
+    /// the server for that many), scrolling to its end reads page after page, the first two not the last.
+    func testViewAllLoadsPageAfterPage() throws {
+        let spec = Self.testServer
+        guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
+            return fail("no proxy on the loopback in front of \(spec)")
+        }
+        addTeardownBlock { proxy.stop() }
+        launchDev(arguments: ["--dev-server", proxy.server(for: spec), "--dev-open", "home"])
+        require("home.screen", timeout: 60, "Home")
+        require("home.rail", timeout: 30, "the shelves")
+        // Lets the shelves settle (focus on Apple TV) before moving through them.
+        sleep(3)
+        proxy.rewriteQuery(path: "/Items", "Limit=200", to: "Limit=20")
+        let pages = { proxy.log.components(separatedBy: "\n").filter { $0 == "GET /Items" }.count }
+        let before = pages()
+        openViewAll()
+        XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "View all's items")
+        shot("view all first page", settled: true)
+        // Not every page at once: a page more than the window holds.
+        XCTAssertLessThanOrEqual(pages() - before, 4, "View all read \(pages() - before) pages before any scroll")
+        for _ in 0..<30 where pages() - before < 5 {
+            #if os(tvOS)
+            XCUIRemote.shared.press(.down)
+            #elseif os(macOS)
+            element("hubDetail").scroll(byDeltaX: 0, deltaY: -600)
+            #else
+            app.windows.firstMatch.swipeUp()
+            #endif
+            // Paces the presses and lets a page asked for land.
+            usleep(600_000)
+        }
+        shot("view all further down")
+        XCTAssertGreaterThanOrEqual(pages() - before, 5, "View all stopped after \(pages() - before) pages of 20")
+    }
+
+    #if !os(iOS)
+    /// View all sorted oldest first goes on loading while its last card, the newest, stays last and in view: each page
+    /// lands before it. With pages of one (the test's proxy asks for that many), going to the end twice reads more than a
+    /// page each time.
+    func testViewAllLoadsOnUnderALastCardThatStays() throws {
+        let spec = Self.testServer
+        guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
+            return fail("no proxy on the loopback in front of \(spec)")
+        }
+        addTeardownBlock { proxy.stop() }
+        launchDev(arguments: ["--dev-server", proxy.server(for: spec), "--dev-open", "home"])
+        require("home.screen", timeout: 60, "Home")
+        require("home.rail", timeout: 30, "the shelves")
+        // Lets the shelves settle (focus on Apple TV) before moving through them.
+        sleep(3)
+        proxy.rewriteQuery(path: "/Items", "Limit=200", to: "Limit=1")
+        openViewAll()
+        require("hubDetail.sort", timeout: 60, "View all's sort")
+        steps.openFilterMenu("hubDetail.sort")
+        let ascending = require("hubDetail.sort.option.0", "Ascending")
+        #if os(tvOS)
+        steps.tvSelect(ascending)
+        #else
+        steps.pressOption(ascending)
+        #endif
+        let pages = { proxy.log.components(separatedBy: "\n").filter { $0 == "GET /Items" }.count }
+        // Until the window is full.
+        var before = -1
+        _ = waitUntil(30, every: 2) {
+            defer { before = pages() }
+            return pages() == before
+        }
+        for _ in 0..<2 {
+            #if os(tvOS)
+            for _ in 0..<12 {
+                XCUIRemote.shared.press(.down)
+                // Paces the presses: the focus engine drops presses that come too close together.
+                usleep(400_000)
+            }
+            #else
+            element("hubDetail").scroll(byDeltaX: 0, deltaY: -20_000)
+            #endif
+            // The pages one by one, as long as the last card shows.
+            sleep(5)
+        }
+        shot("view all oldest first")
+        let read = pages() - before
+        XCTAssertGreaterThanOrEqual(read, 5, "View all read \(read) pages of one on reaching its end twice")
+    }
+    #endif
 
     /// A library shows its spinner alone until its items are in (the test's proxy holds them), then its grid.
     func testLibraryShowsASpinnerUntilItsItems() throws {
-        let spec = try server()
+        let spec = Self.testServer
         guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
             return fail("no proxy on the loopback in front of \(spec)")
         }
@@ -250,9 +316,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         guard let card = focusedCard(within: 10) else { return fail("no card took focus once the items came in") }
         XCTAssertEqual(card.identifier, anyCard.firstMatch.identifier, "focus on the library's first card")
         #endif
-        // Lets the items' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("library loaded")
+        shot("library loaded", settled: true)
     }
 
     /// Home keeps its places as it loads: the test's proxy answers the server's Live TV check 1.5 s after it comes (within
@@ -263,7 +327,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
     /// chips keep their places as Live TV's destination, the libraries and Continue Watching arrive. A burst of shots is
     /// kept.
     func testHomeHoldsItsPlacesAsItLoads() throws {
-        let spec = try server()
+        let spec = Self.testServer
         guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
             return fail("no proxy on the loopback in front of \(spec)")
         }
@@ -403,9 +467,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         sleep(3)
         openViewAll()
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "View all's items")
-        // Lets the items' artwork and the title row settle before the shot and the frames are read.
-        sleep(3)
-        shot("view all top")
+        shot("view all top", settled: true)
         let title = require("hubDetail.title", "View all's title")
         let sort = require("hubDetail.sort", "View all's sort")
         // A Mac menu button reads its label as its title.
@@ -453,9 +515,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         openViewAll()
         let row = anyCard.firstMatch
         XCTAssertTrue(row.exists(within: 20), "the hub detail's items")
-        // Lets the rows' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("hub detail list")
+        shot("hub detail list", settled: true)
         let width = app.windows.firstMatch.exists ? app.windows.firstMatch.frame.width : app.frame.width
         XCTAssertGreaterThan(row.frame.width, width / 2, "an item is a list row across the screen (\(row.frame.width) of \(width))")
     }
@@ -471,9 +531,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         sleep(3)
         openViewAll()
         XCTAssertTrue(anyCard.firstMatch.exists(within: 20), "the hub detail's items")
-        // Lets the items' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("hub detail columns")
+        shot("hub detail columns", settled: true)
         requireColumns(wide: 4, poster: 7, "View all")
         try launch("libraries")
         require("libraries.screen", timeout: 60, "Libraries")
@@ -482,9 +540,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         steps.showLibraryTab("browse")
         require("libraries.grid", timeout: 30, "the Browse grid")
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the library's cards")
-        // Lets the cards' artwork load before the shot; nothing signals it.
-        sleep(4)
-        shot("library grid columns")
+        shot("library grid columns", settled: true)
         requireColumns(wide: 4, poster: 7, "Movies' Browse grid")
     }
 
@@ -566,13 +622,10 @@ final class HomeLibrariesTests: PlezyUITestCase {
             // The sidebar's rows are the libraries' only list; Home's own chips stay.
             let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'nav.library.'")).firstMatch
             XCTAssertTrue(row.exists(within: 30), "the sidebar lists the libraries")
-            // Lets the chips and artwork finish drawing before the shot.
-            sleep(2)
-            shot("home shortcuts beside the sidebar")
+            shot("home shortcuts beside the sidebar", settled: true)
             #if os(macOS)
             watch.hover()
-            sleep(1)
-            shot("home chip hovered")
+            shot("home chip hovered", settled: true)
             #endif
             XCTAssertEqual(libraries.count, 0, "no library chips where the sidebar lists the libraries")
             app.typeKey("r", modifierFlags: .command)
@@ -594,9 +647,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
             #endif
             shot("home shortcuts")
             scrollShortcuts(to: lastLibrary)
-            // Lets the row's scroll come to rest before the shot.
-            sleep(1)
-            shot("home library chips")
+            shot("home library chips", settled: true)
             app.typeKey("r", modifierFlags: .command)
             XCTAssertTrue(element("hub.continue_watching").exists(within: 30), "Home back after ⌘R")
             scrollShortcuts(to: library)
@@ -626,7 +677,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         guard let second = ProcessInfo.processInfo.environment["PLEZY_SECOND_SERVER"].flatMap({ $0.isEmpty ? nil : $0 }) else {
             throw XCTSkip("PLEZY_SECOND_SERVER names no second server")
         }
-        launchDev(arguments: ["--dev-server", try server(), "--dev-server", second, "--dev-open", "home"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-server", second, "--dev-open", "home"])
         require("home.screen", timeout: 60, "Home")
         require("home.shortcuts", timeout: 30, "Home's shortcut chips")
         let named = app.descendants(matching: .any)
@@ -642,9 +693,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         guard other.exists(within: 30) else { return fail("no chip of the second server's names it beside \(named.label)") }
         // Where the first server's chips meet the second's.
         scrollShortcuts(to: other)
-        // Lets the row's scroll come to rest before the shot.
-        sleep(2)
-        shot("home library chips two servers")
+        shot("home library chips two servers", settled: true)
         let title = other.label.components(separatedBy: " · ")[0]
         hit(other)
         requireLibrarySelected(title)
@@ -770,9 +819,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
             _ = waitUntil(1) { keyboardFocus != before }
             tabs += 1
             if tabs == 3 {
-                // The focused card's backdrop fades in for the shot.
-                sleep(1)
-                shot("home keys on a card")
+                shot("home keys on a card", settled: true)
             }
         }
         shot("view all card focused")
@@ -794,7 +841,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
     /// marked watched on the server leaves the row on the next return, and focus moves to the show's Second Episode that
     /// replaces it.
     func testContinueWatchingRefreshesAsHomeShows() throws {
-        let records = try WatchRecords.ownAccount(on: server())
+        let records = try WatchRecords.ownAccount(on: Self.testServer)
         addTeardownBlock { try records.removeAccount() }
         try records.set("Maestro Episode 2", seconds: 70, ago: 0)
         try records.set("Resume Movie", seconds: 90, ago: 60)
@@ -835,14 +882,14 @@ final class HomeLibrariesTests: PlezyUITestCase {
 
         XCUIRemote.shared.press(.right)
         XCUIRemote.shared.press(.right)
-        guard waitUntil(3, { focusedCard(within: 1)?.label == "Second Show" }), let episode = focusedCard(within: 1)?.identifier else {
+        guard waitUntil(3, { focusedCard(within: 1)?.label.hasPrefix("Second Show, ") == true }), let episode = focusedCard(within: 1)?.identifier else {
             return fail("Right doesn't reach Second Show's card: \(continueWatching())")
         }
         try records.set("Pilot", seconds: 0, played: true, ago: -120)
         backToTheFront()
         let replaced = waitUntil(30) {
             guard let focused = focusedCard(within: 1) else { return false }
-            return !element(episode).exists && focused.label == "Second Show" && focused.identifier != episode
+            return !element(episode).exists && focused.label.hasPrefix("Second Show, ") && focused.identifier != episode
         }
         shot("continue watching replaced")
         if !replaced { fail("focus didn't move to the show's next episode as the watched one left: \(continueWatching())") }
@@ -853,7 +900,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
     /// Movie, played on the server after Home loaded, comes to the front), signed in as an account of the test's own. On
     /// Apple TV through the sidebar: Menu from the first shelf, then Select on Home.
     func testPickingHomeAgainRefreshesIt() throws {
-        let records = try WatchRecords.ownAccount(on: server())
+        let records = try WatchRecords.ownAccount(on: Self.testServer)
         addTeardownBlock { try records.removeAccount() }
         try records.set("Maestro Episode 2", seconds: 70, ago: 0)
         try records.set("Resume Movie", seconds: 90, ago: 60)
@@ -894,12 +941,13 @@ final class HomeLibrariesTests: PlezyUITestCase {
     }
     #endif
 
-    /// Continue Watching's card titles, left to right.
+    /// Continue Watching's card titles, left to right: an episode card's label goes on with its caption.
     private func continueWatching() -> [String] {
         let cards = element("hub.continue_watching").descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'card.' AND NOT identifier ENDSWITH '.menu'")).allElementsBoundByIndex
         var seen = Set<String>()
-        return cards.filter { seen.insert($0.identifier).inserted }.sorted { $0.frame.minX < $1.frame.minX }.map(\.label)
+        return cards.filter { seen.insert($0.identifier).inserted }.sorted { $0.frame.minX < $1.frame.minX }
+            .map { $0.label.components(separatedBy: ", ").first ?? $0.label }
     }
 
     #if os(tvOS)
@@ -955,26 +1003,49 @@ final class HomeLibrariesTests: PlezyUITestCase {
         XCTAssertNotNil(focusedCard(within: 15), "the library's first item takes focus")
         #endif
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the grid's items")
-        // Lets the grid's artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("libraries opened on browse")
+        shot("libraries opened on browse", settled: true)
         sheets()
         alphabet()
 
         steps.showLibraryTab("recommended")
         require("libraries.recommended", timeout: 30, "Recommended")
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "Recommended's hubs")
-        // Lets the hubs' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("libraries recommended")
+        shot("libraries recommended", settled: true)
 
         steps.showLibraryTab("collections")
         let picks = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'card.' AND label == 'Plezy Picks'")).firstMatch
         XCTAssertTrue(picks.exists(within: 30), "the collection Plezy Picks")
-        // Lets the collections' artwork load before the shot; nothing signals it.
-        sleep(2)
-        shot("libraries collections")
+        shot("libraries collections", settled: true)
     }
+
+    #if os(iOS)
+    /// Collections pulled down loads again.
+    func testCollectionsPulledDownLoadAgain() throws {
+        let spec = Self.testServer
+        guard let upstream = ServerProxy.upstream(of: spec), let proxy = ServerProxy(upstream: upstream) else {
+            return fail("no proxy on the loopback in front of \(spec)")
+        }
+        addTeardownBlock { proxy.stop() }
+        launchDev(arguments: ["--dev-server", proxy.server(for: spec), "--dev-open", "libraries"])
+        require("libraries.screen", timeout: 60, "Libraries")
+        steps.pickLibrary("Movies")
+        steps.showLibraryTab("collections")
+        XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the collections")
+        // Lets what the tab still loads end, so a request after the pull is the pull's.
+        sleep(5)
+        // The lists asked for, not the artwork.
+        let lists = { proxy.log.components(separatedBy: "\n").filter { $0 == "GET /Items" }.count }
+        let before = lists()
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        start.press(
+            forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)), withVelocity: .default,
+            thenHoldForDuration: 0.5
+        )
+        XCTAssertTrue(waitUntil(5) { lists() > before }, "pulled down, Collections asks the server for nothing")
+        XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the collections again")
+        shot("collections pulled down", settled: true)
+    }
+    #endif
 
     func testLibraryList() throws {
         try launch("libraries", settings: ["view_mode=list"])
@@ -982,9 +1053,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         steps.pickLibrary("Movies")
         require("libraries.grid", timeout: 30, "the Browse list")
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the list's rows")
-        // Lets the rows' artwork load before the shot; nothing signals it.
-        sleep(3)
-        shot("libraries list")
+        shot("libraries list", settled: true)
     }
 
     #if os(iOS)
@@ -1083,9 +1152,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         steps.showLibraryTab("playlists")
         let binge = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'card.' AND label == 'Binge'")).firstMatch
         XCTAssertTrue(binge.exists(within: 30), "the playlist Binge")
-        // Lets the playlists' artwork load before the shot; nothing signals it.
-        sleep(2)
-        shot("libraries playlists")
+        shot("libraries playlists", settled: true)
         #if os(tvOS)
         steps.tvFocus([(.down, 3)]) {
             app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true AND label BEGINSWITH 'Binge'")).firstMatch.exists
@@ -1096,9 +1163,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         #endif
         require("playlist", timeout: 30, "Binge's screen")
         require("playlist.row.2", timeout: 30, "Binge's third row")
-        // Lets the playlist's artwork load before the shot; nothing signals it.
-        sleep(2)
-        shot("playlist detail")
+        shot("playlist detail", settled: true)
     }
 
     /// Shuffle on the Music library (the header row's, else a phone's ⋯ menu's) starts a shuffled queue of its tracks,
@@ -1110,9 +1175,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         steps.pickLibrary("Music")
         require("libraries.grid", timeout: 30, "the Music library's Browse grid")
         XCTAssertTrue(anyCard.firstMatch.exists(within: 30), "the library's artists")
-        // Lets the artists' artwork load before the shot; nothing signals it.
-        sleep(2)
-        shot("music library")
+        shot("music library", settled: true)
         let shuffle = element("libraries.shuffle")
         #if os(iOS)
         if !shuffle.exists(within: 5) {
@@ -1184,8 +1247,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
         require("libraries.screen", timeout: 60, "Libraries")
         let library = "Home Videos"
         require("nav.library.\(library)", timeout: 60, "\(library) in the sidebar")
-        sleep(2)
-        shot("sidebar")
+        shot("sidebar", settled: true)
         setVisibility(library)
         let title = require("nav.hiddenLibraries", timeout: 10, "the sidebar's hidden libraries group")
         let hidden = element("nav.library.\(library)")
@@ -1193,11 +1255,9 @@ final class HomeLibrariesTests: PlezyUITestCase {
         shot("sidebar hidden closed")
         title.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).click()
         XCTAssertTrue(hidden.exists(within: 5), "a click at the title's trailing end opens the group")
-        sleep(1)
-        shot("sidebar hidden open")
+        shot("sidebar hidden open", settled: true)
         title.hover()
-        sleep(1)
-        shot("sidebar hidden title hovered")
+        shot("sidebar hidden title hovered", settled: true)
         hit(title)
         XCTAssertTrue(hidden.waitForNonExistence(timeout: 5), "a click on the title closes the group")
         shot("sidebar hidden closed again")
@@ -1224,8 +1284,7 @@ final class HomeLibrariesTests: PlezyUITestCase {
             shot("library header \(library)")
         }
         element("libraries.library").hover()
-        sleep(2)
-        shot("library header title hovered")
+        shot("library header title hovered", settled: true)
     }
     #endif
 
@@ -1257,18 +1316,14 @@ final class HomeLibrariesTests: PlezyUITestCase {
     private func sheets() {
         for (id, name) in [("libraries.sort", "sort"), ("libraries.grouping", "grouping")] {
             steps.openFilterMenu(id)
-            // Lets the menu finish opening before the shot.
-            sleep(1)
-            shot("libraries \(name)")
+            shot("libraries \(name)", settled: true)
             steps.dismissMenu()
             XCTAssertTrue(steps.option(id).waitForNonExistence(timeout: 10), "the \(name) menu closed")
         }
         steps.pressInHeader("libraries.filters", "the Filters capsule")
         let field = steps.prefixed("libraries.filter.")
         XCTAssertTrue(field.exists(within: 10), "the filters' fields")
-        // Lets the sheet finish opening before the shot.
-        sleep(1)
-        shot("libraries filters")
+        shot("libraries filters", settled: true)
         closeSheet()
         XCTAssertTrue(field.waitForNonExistence(timeout: 10), "the filters closed")
     }
@@ -1326,17 +1381,13 @@ final class HomeLibrariesTests: PlezyUITestCase {
         XCTAssertTrue(toggle.exists(within: 10), "\(library)'s switch")
         #if os(tvOS)
         steps.tvFocus([(.down, 12), (.up, 12)]) { steps.hasFocus(toggle) }
-        // Lets the focused row's lift finish before the shot.
-        sleep(1)
-        shot("manage libraries")
+        shot("manage libraries", settled: true)
         XCUIRemote.shared.press(.select)
         // Lets the switch's change save before Menu leaves the page.
         sleep(2)
         XCUIRemote.shared.press(.menu)
         #else
-        // Lets the page finish pushing in before the shot.
-        sleep(1)
-        shot("manage libraries")
+        shot("manage libraries", settled: true)
         hit(toggle)
         // Lets the switch's change save before Back leaves the page.
         sleep(2)
@@ -1358,9 +1409,9 @@ final class HomeLibrariesTests: PlezyUITestCase {
     /// `name`, a library chip's label, is one of the server's libraries (where the server is Jellyfin, whose API lists
     /// them).
     private func requireServerLibrary(_ name: String) {
-        guard let records = try? WatchRecords(server: server()) else { return }
+        guard Self.testServer.hasPrefix("jellyfin=") else { return }
         do {
-            let names = try records.libraries()
+            let names = try WatchRecords(server: Self.testServer).libraries()
             XCTAssertTrue(names.contains(name), "the library chip's \(name) is none of the server's libraries \(names)")
         } catch {
             fail("the server's libraries: \(error)")

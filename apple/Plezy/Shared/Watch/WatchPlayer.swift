@@ -240,7 +240,7 @@ struct WatchSessionSheet: View {
             }
             .formStyle(.grouped)
             .pageTitle(room.title)
-            .sheetToolbar(close: SheetAction(title: T.shared.nav.close, id: "watch.sheet.close") {
+            .sheetToolbar(close: SheetAction(title: T.shared.common.close, id: "watch.sheet.close") {
                 store.dispatch(command: PlayerCommandCloseMenu.shared)
             })
             .navigationDestination(for: WatchPage.self) { page in
@@ -268,8 +268,9 @@ struct WatchTVSessionPanel: View {
     let watch: PlayerWatchUi
     let store: PlayerStore
     let focus: FocusState<PlayerFocus?>.Binding
+    /// The pages open over the first one, the last shown.
+    @Binding var pages: [WatchPage]
 
-    @State private var pages: [WatchPage] = []
     @State private var asking: Asking?
     /// The count of copies the room took when the copies page's pick went out; nil before one.
     @State private var picked: Int32?
@@ -291,18 +292,14 @@ struct WatchTVSessionPanel: View {
 
     var body: some View {
         let room = watch.room
-        ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
-                if let page = pages.last {
-                    pageRows(page, room: room).id(page)
-                } else {
-                    rootRows(room)
-                }
+        VStack(alignment: .leading, spacing: 4) {
+            if let page = pages.last {
+                pageRows(page, room: room)
+            } else {
+                rootRows(room)
             }
-            // Rows in from the card's edges, as AVKit's menus have them.
-            .padding(.horizontal, 12)
         }
-        .frame(maxHeight: 600)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("watch.sheet")
         .backAction(pages.isEmpty ? nil : { pop() })
         .confirmation(asking.map { Confirmation($0.confirm, id: $0.id) }, onConfirm: {
@@ -565,11 +562,11 @@ private struct WatchMismatchSheet: View {
                     WatchMismatchBlock(mismatch: mismatch, actions: actions, showsTitle: false, playFocus: $playFocused)
                         .padding(.vertical, 4)
                 }
-                SheetActionsSection(actions: [SheetAction(title: T.shared.nav.close, id: "watch.mismatch.close", action: close)])
+                SheetActionsSection(actions: [SheetAction(title: T.shared.common.close, id: "watch.mismatch.close", action: close)])
             }
             .formStyle(.grouped)
             .pageTitle(mismatch.title)
-            .sheetToolbar(close: SheetAction(title: T.shared.nav.close, id: "watch.mismatch.close", action: close))
+            .sheetToolbar(close: SheetAction(title: T.shared.common.close, id: "watch.mismatch.close", action: close))
             .navigationDestination(for: WatchPage.self) { page in
                 Form {
                     WatchPageForm(page: page, room: watch.room, actions: actions) { if !path.isEmpty { path.removeLast() } }

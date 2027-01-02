@@ -14,20 +14,23 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.IOException
 
-/** The bounds of a receiver's socket server; tests shorten them. */
+/** The bounds of a receiver's socket server, and where it listens; tests narrow them. */
 internal data class ServerLimits(
     val maxConnections: Int = 32,
     val maxConnectionsPerSource: Int = 5,
     /** How long a connection may take to send its upgrade request. */
     val upgradeTimeoutMs: Long = 10_000,
     val preferredPort: Int = CastServer.PORT,
+    /** The address it listens on: every one of the device's, as senders are on the network. */
+    val host: String = "0.0.0.0",
 )
 
 /**
@@ -51,12 +54,12 @@ internal class CastServer(
         close()
         this.accept = accept
         val bound = try {
-            aSocket(selector).tcp().bind("0.0.0.0", limits.preferredPort) { reuseAddress = true }
+            aSocket(selector).tcp().bind(limits.host, limits.preferredPort) { reuseAddress = true }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Port ${limits.preferredPort} is taken; using a free one" }
-            aSocket(selector).tcp().bind("0.0.0.0", 0)
+            aSocket(selector).tcp().bind(limits.host, 0)
         }
         server = bound
         acceptJob = scope.launch {
@@ -66,8 +69,11 @@ internal class CastServer(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (server === bound) Log.w(TAG, e) { "Accept failed" }
-                    return@launch
+                    if (server !== bound) return@launch
+                    // Too many open files, a connection reset before it was taken: the next one may come through.
+                    Log.w(TAG, e) { "Accept failed" }
+                    delay(ACCEPT_PAUSE_MS)
+                    continue
                 }
                 launch { serve(socket) }
             }
@@ -125,6 +131,7 @@ internal class CastServer(
     companion object {
         const val PORT: Int = 48640
         private const val TAG = "CastServer"
+        private const val ACCEPT_PAUSE_MS = 500L
     }
 }
 
@@ -134,6 +141,8 @@ private class SocketTransport(val ws: WebSocketWire.WebSocket, override val remo
 
     override fun send(frame: Frame): Boolean = ws.send(frame)
 
+    override fun allowLargeFrames() = ws.allowLargeFrames()
+
     override fun close() = ws.close(CloseReason.Codes.NORMAL.code, "")
 }
 
@@ -142,7 +151,7 @@ private class SocketTransport(val ws: WebSocketWire.WebSocket, override val remo
  * connect blocks its thread (Android forbids that on the main one), so it runs on IO.
  */
 internal suspend fun connectCast(selector: SelectorManager, scope: CoroutineScope, host: String, port: Int, timeoutMs: Long = 10_000): FrameTransport =
-    withTimeout(timeoutMs) {
+    withTimeoutOrNull(timeoutMs) {
         val socket = withContext(Dispatchers.IO) { aSocket(selector).tcp().connect(host, port) }
         try {
             val authority = if (':' in host) "[$host]:$port" else "$host:$port"
@@ -151,4 +160,4 @@ internal suspend fun connectCast(selector: SelectorManager, scope: CoroutineScop
             socket.close()
             throw e
         }
-    }
+    } ?: throw IOException("$host:$port didn't answer within $timeoutMs ms")

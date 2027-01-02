@@ -4,6 +4,7 @@ import com.edde746.plezy.input.PlayerCommand
 import com.edde746.plezy.input.PlayerMenu
 import com.edde746.plezy.playback.PlaybackFailure
 import com.edde746.plezy.playback.session.NextEpisode
+import com.edde746.plezy.playback.session.SessionChoice
 import com.edde746.plezy.presentation.watch.PlayerWatchUi
 import com.edde746.plezy.presentation.watch.WatchPlayBlockedUi
 import dev.edde746.mpv.engine.EngineError
@@ -41,14 +42,13 @@ class PlayerRulesTest {
                 PlayerMenu.CUSTOM_SPEED to PlayerMenu.OPTIONS,
                 PlayerMenu.SUBTITLE_DELAY to PlayerMenu.SUBTITLES,
                 PlayerMenu.AUDIO_DELAY to PlayerMenu.AUDIO,
-                PlayerMenu.MORE_SUBTITLES to PlayerMenu.SUBTITLES,
-                PlayerMenu.SUBTITLE_LANGUAGE to PlayerMenu.SUBTITLES,
                 PlayerMenu.OPTIONS to PlayerMenu.OPTIONS,
                 PlayerMenu.VIDEO_FIT to PlayerMenu.OPTIONS,
                 PlayerMenu.ZOOM to PlayerMenu.OPTIONS,
                 PlayerMenu.SHADERS to PlayerMenu.OPTIONS,
                 PlayerMenu.SLEEP_TIMER to PlayerMenu.OPTIONS,
                 PlayerMenu.AUDIO_CHANNELS to PlayerMenu.AUDIO,
+                PlayerMenu.CENTER_BOOST to PlayerMenu.AUDIO,
                 PlayerMenu.AUDIO_OUTPUT to PlayerMenu.AUDIO,
                 PlayerMenu.WATCH_TOGETHER to PlayerMenu.WATCH_TOGETHER,
                 PlayerMenu.TRACKS to PlayerMenu.TRACKS,
@@ -95,6 +95,10 @@ class PlayerRulesTest {
     @Test
     fun theSpinnerCoversTheVideoOnlyWhileItLoads() = playerTest {
         sessionInfo { it.copy(resolving = true) }
+        assertEquals(PlayerCentre.Loading("Preparing stream…"), state.centre)
+        sessionInfo { it.copy(choice = SessionChoice("Join", listOf("From start", "Live"))) }
+        assertNull(state.centre, "nothing loads until the question is answered")
+        dispatch(state.choice!!.options[1].command)
         assertEquals(PlayerCentre.Loading("Preparing stream…"), state.centre)
         sessionInfo { it.copy(resolving = false) }
         assertEquals(PlayerCentre.Loading("Opening…"), state.centre)

@@ -5,8 +5,10 @@ import com.edde746.plezy.presentation.browse.PlaceholderKind
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -32,11 +34,17 @@ import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.edde746.plezy.image.Artwork
+import com.edde746.plezy.model.MediaRatingSource
+import com.edde746.plezy.presentation.ratings.inlineRatingBadges
+import com.edde746.plezy.presentation.ratings.ratingsSemanticLabel
+import com.edde746.plezy.ui.ratings.RatingBadge
 import com.edde746.plezy.ui.adaptive.LocalWindowLayout
 import com.edde746.plezy.ui.adaptive.WidthClass
 import com.edde746.plezy.ui.adaptive.largeFontScale
@@ -79,6 +87,7 @@ internal fun listThumbnailWidth(): Dp = if (LocalWindowLayout.current.widthClass
  * line of artwork, texts and [trailing]. [modifier] comes before the row's focus target: its focus memory, harness name,
  * semantics and menu gestures. [titleMuted] (a played track in the queue) sets the title in the muted colour too.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun EpisodeListRow(
     title: String,
@@ -92,6 +101,7 @@ internal fun EpisodeListRow(
     onLongClick: (() -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
     keepsArtworkBeside: Boolean = false,
+    ratings: List<MediaRatingSource> = emptyList(),
     badge: @Composable () -> Unit = {},
     titleMuted: Boolean = false,
     artwork: @Composable () -> Unit,
@@ -162,6 +172,22 @@ internal fun EpisodeListRow(
             infoLine?.let {
                 BasicText(it, style = typography.bodySmall, maxLines = if (largeText) Int.MAX_VALUE else infoLines, overflow = TextOverflow.Ellipsis, color = muted)
             }
+            if (ratings.isNotEmpty()) {
+                val badges = remember(ratings) { inlineRatingBadges(ratings) }
+                val label = remember(ratings) { ratingsSemanticLabel(ratings) }
+                FlowRow(
+                    Modifier
+                        .padding(top = 2.dp)
+                        .clearAndSetSemantics { contentDescription = label },
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val badgeColor = colors.muted(content.value)
+                    for (entry in badges) {
+                        RatingBadge(entry, 12.dp, typography.bodySmall, badgeColor)
+                    }
+                }
+            }
             badge()
             overview?.let {
                 BasicText(
@@ -178,19 +204,16 @@ internal fun EpisodeListRow(
 }
 
 /**
- * An episode's 16:9 thumbnail: [artwork], else [fallbackArtwork] where it has none or it fails to load, else the TV
- * icon; blurred past recognition while [blurred] (spoilers hidden), its [progress] inside the bottom edge
- * ([ArtworkProgress]), a check while [watched]; [overlay] over it (a TV card's code).
+ * An episode's 16:9 thumbnail: [artwork], or the TV icon where it has none or it fails to load; blurred past recognition
+ * while [blurred] (spoilers hidden), its [progress] inside the bottom edge ([ArtworkProgress]), a check while [watched].
  */
 @Composable
 internal fun EpisodeThumbnail(
     artwork: Artwork?,
     blurred: Boolean,
     modifier: Modifier,
-    fallbackArtwork: Artwork? = null,
-    watched: Boolean = false,
-    progress: Float? = null,
-    overlay: @Composable BoxScope.() -> Unit = {},
+    watched: Boolean,
+    progress: Float?,
 ) {
     Box(modifier.aspectRatio(16f / 9f).clip(ThumbnailShape)) {
         RemoteImage(
@@ -199,7 +222,6 @@ internal fun EpisodeThumbnail(
             modifier = Modifier.matchParentSize(),
             blank = PlezyColors.SurfaceHigh,
             blankUnderAlpha = true,
-            fallbackArtwork = fallbackArtwork,
             blurred = blurred,
             error = { ArtworkPlaceholder(PlaceholderKind.EPISODE) },
         )
@@ -216,6 +238,5 @@ internal fun EpisodeThumbnail(
             )
         }
         progress?.let { ArtworkProgress(it, Modifier.matchParentSize()) }
-        overlay()
     }
 }
