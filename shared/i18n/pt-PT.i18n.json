@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Mostrar temporada e episódio nos cartões de episódio",
     "showSeasonPostersOnTabs": "Mostrar pósteres de temporada nos separadores",
     "showSeasonPostersOnTabsDescription": "Mostrar o póster de cada temporada por cima do separador",
+    "showHomeArtwork": "Mostrar imagem no Início",
+    "showHomeArtworkDescription": "Mostra a imagem, o logótipo e a sinopse do título selecionado acima da primeira linha",
     "visualEffects": "Efeitos visuais",
     "visualEffectsAuto": "Automático",
     "visualEffectsAutoDescription": "Reduzir os efeitos automaticamente em dispositivos menos potentes",

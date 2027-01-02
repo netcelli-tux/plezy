@@ -740,7 +740,8 @@ struct DetailLogoBox {
 /// The item's clear logo, fitted in `box`; without one (or when it fails) its title in bold, shrinking to fit three
 /// lines.
 struct DetailTitleArt: View {
-    let hero: DetailHeroUi
+    let name: String
+    let logo: Artwork?
     let centered: Bool
     let box: DetailLogoBox
     let fontSize: CGFloat
@@ -751,7 +752,7 @@ struct DetailTitleArt: View {
     @State private var failed = false
 
     var body: some View {
-        let title = Text(hero.title)
+        let title = Text(name)
             .font(.system(size: fontSize * scale, weight: .bold))
             .foregroundStyle(Palette.onBackground)
             .multilineTextAlignment(centered ? .center : .leading)
@@ -776,7 +777,7 @@ struct DetailTitleArt: View {
                 }
             }
             .accessibilityElement()
-            .accessibilityLabel(hero.title)
+            .accessibilityLabel(name)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("detail.title")
             .preference(key: DetailLogoShown.self, value: !failed)

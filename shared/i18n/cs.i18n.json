@@ -236,6 +236,8 @@
     "showEpisodeNumberOnCardsDescription": "Zobrazí na kartách epizod číslo sezóny a epizody",
     "showSeasonPostersOnTabs": "Zobrazit plakáty sezón na záložkách",
     "showSeasonPostersOnTabsDescription": "Zobrazí plakát každé sezóny nad její záložkou",
+    "showHomeArtwork": "Zobrazit obrázek na domovské obrazovce",
+    "showHomeArtworkDescription": "Zobrazí obrázek, logo a popis vybraného titulu nad první řadou",
     "visualEffects": "Vizuální efekty",
     "visualEffectsAuto": "Automaticky",
     "visualEffectsAutoDescription": "Na zařízeních s nízkým výkonem automaticky omezí efekty",

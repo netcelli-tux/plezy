@@ -44,7 +44,7 @@ struct PlayerMenuBar: View {
                 sheetButton(.queue, systemImage: "play.square.stack", label: T.shared.videoControls.queue, id: "player.queue")
             }
             // Made anew as the buttons before it come and go: iOS 27.0 kept the whole row's frame as the accessibility
-            // frame of a ⋯ made before the track and chapter buttons joined it.
+            // frame of an options button made before the track and chapter buttons joined it.
             options.id([state.showsAudioMenu, state.showsSubtitleMenu, state.chapters.isEmpty, state.queue.isEmpty])
             #endif
         }
@@ -166,10 +166,8 @@ struct PlayerMenuContent {
         // TV panel, `PlayerSheets`).
         case .options, .speed, .customSpeed, .videoFit, .zoom, .shaders, .sleepTimer, .audioChannels, .centerBoost, .audioOutput,
              .subtitleDelay, .audioDelay, .watchTogether, .tracks, .subtitleSearch, .versions, .fileInfo, .chapters, .queue, .contentStrip,
-             .dolbyVisionConversion, .httpStatus:
-            // By its own page: Apple TV keeps the speeds beside the custom speed opened from them.
-            let option = (state.options + state.audioOptions + [state.videoFit].compactMap { $0 }).first { $0.page == menu }
-            entries = option.map { Self.choices($0.choices, store: store) } ?? []
+             .dolbyVisionConversion, .httpStatus, .info:
+            entries = state.openOption.map { Self.choices($0.choices, store: store) } ?? []
         }
     }
 
@@ -217,7 +215,7 @@ extension PlayerMenu {
         case .subtitles: .subtitleDelay
         case .speed, .customSpeed, .subtitleDelay, .audioDelay, .options, .videoFit, .zoom,
              .shaders, .sleepTimer, .audioChannels, .centerBoost, .audioOutput, .watchTogether, .tracks, .subtitleSearch, .versions,
-             .fileInfo, .chapters, .queue, .contentStrip, .dolbyVisionConversion, .httpStatus:
+             .fileInfo, .chapters, .queue, .contentStrip, .dolbyVisionConversion, .httpStatus, .info:
             nil
         }
     }
@@ -227,7 +225,7 @@ extension PlayerMenu {
     var isNativeMenu: Bool {
         switch self {
         case .audioDelay, .subtitleDelay, .customSpeed, .watchTogether, .tracks, .subtitleSearch, .fileInfo, .chapters, .queue,
-             .contentStrip:
+             .contentStrip, .info:
             false
         case .audio, .subtitles, .speed, .options, .videoFit, .zoom, .shaders,
              .sleepTimer, .audioChannels, .centerBoost, .audioOutput, .versions, .dolbyVisionConversion, .httpStatus:
@@ -325,7 +323,7 @@ struct PlayerOptionsButton: View {
 
     var body: some View {
         PlayerIconButton(
-            systemImage: "ellipsis",
+            systemImage: "slider.horizontal.3",
             label: T.shared.player.options.title,
             id: "player.more",
             selected: PlayerPanelTab(state) == .options,
@@ -481,7 +479,7 @@ struct PlayerOptionsButton: View {
     private var button: some View {
         NativeMenuButton(
             menu: .options,
-            systemImage: "ellipsis",
+            systemImage: "slider.horizontal.3",
             label: T.shared.player.options.title,
             value: nil,
             id: "player.more",
@@ -495,7 +493,7 @@ struct PlayerOptionsButton: View {
         Menu {
             NativeMenuEntries(entries: NativeMenu.options(PlayerMenuTracking.opened ?? state, store: store, shaders: shaderPrompts).children ?? [])
         } label: {
-            PlayerMenuIcon(systemImage: "ellipsis.circle")
+            PlayerMenuIcon(systemImage: "slider.horizontal.3")
         }
         .playerMenuStyle(menu: .options, label: T.shared.player.options.title, value: nil, id: "player.more")
     }
@@ -676,7 +674,7 @@ private struct NativeMenu {
         )
     }
 
-    /// The options menu, with no title over it (the button's ellipsis says what it is, and the menu keeps the room): on a
+    /// The options menu, with no title over it (the button's sliders say what it is, and the menu keeps the room): on a
     /// touch screen Lock screen (`PlayerUiState.lockLabel`), which locks it once the menu has gone, and on iPhone the rotation
     /// lock (`PlayerUiState.rotationLocked`); then the options (`option`), the playback info's switch among them.
     static func options(_ state: PlayerUiState, store: PlayerStore, shaders: ShaderPrompts? = nil) -> NativeMenu {

@@ -37,7 +37,7 @@ internal class AppearancePage(
                 AppSettings.libraryDensity, AppSettings.gridSpacing, AppSettings.episodePosterMode, AppSettings.showEpisodeNumberOnCards,
                 AppSettings.showSeasonPostersOnTabs, AppSettings.hideSpoilers, AppSettings.showWatchedIndicators, AppSettings.focusGlow,
                 AppSettings.continueWatchingAction, AppSettings.episodeAction, AppSettings.useGlobalHubs, AppSettings.showServerNameOnHubs,
-                AppSettings.showExploreTab,
+                AppSettings.showExploreTab, AppSettings.showHomeArtwork,
                 AppSettings.alwaysKeepSidebarOpen, AppSettings.groupLibrariesByServer, AppSettings.showNavBarLabels,
                 AppSettings.showUnwatchedCount, AppSettings.liveTvDefaultFavorites,
             ),
@@ -105,6 +105,7 @@ internal class AppearancePage(
             rows.toggle(SHOW_WATCHED_INDICATORS, AppSettings.showWatchedIndicators, T.settings.showWatchedIndicators, T.settings.showWatchedIndicatorsDescription, SettingIcon.CHECK),
         )
         val home = listOfNotNull(
+            if (facts.appleTv) rows.toggle(SHOW_HOME_ARTWORK, AppSettings.showHomeArtwork, T.settings.showHomeArtwork, T.settings.showHomeArtworkDescription, SettingIcon.IMAGE) else null,
             rows.choice(
                 CONTINUE_WATCHING_ACTION, AppSettings.continueWatchingAction, T.settings.continueWatchingAction,
                 choices(ContinueWatchingAction.entries, { if (it == ContinueWatchingAction.PLAY) T.settings.continueWatchingPlay else T.settings.continueWatchingDetails }),
@@ -150,6 +151,7 @@ internal class AppearancePage(
         const val SHOW_SEASON_POSTERS = "show_season_posters_on_tabs"
         const val HIDE_SPOILERS = "hide_spoilers"
         const val SHOW_WATCHED_INDICATORS = "show_watched_indicators"
+        const val SHOW_HOME_ARTWORK = "show_home_artwork"
         const val CONTINUE_WATCHING_ACTION = "continue_watching_action"
         const val EPISODE_ACTION = "episode_action"
         const val USE_GLOBAL_HUBS = "use_global_hubs"
