@@ -366,3 +366,38 @@ private struct CopyPickerDialog: ViewModifier {
             }
     }
 }
+
+/// A logo or title for the Home artwork header: the item's clear logo fitted in the given size, or
+/// its title in bold text when there is no logo.
+private struct HomeLogoOrTitle: View {
+    let title: String
+    let logo: Artwork?
+    let maxWidth: CGFloat
+    let maxHeight: CGFloat
+    let fontSize: CGFloat
+
+    @ScaledMetric(relativeTo: .largeTitle) private var scale: CGFloat = 1
+    @State private var failed = false
+
+    var body: some View {
+        let text = Text(title)
+            .font(.system(size: fontSize * scale, weight: .bold))
+            .foregroundStyle(Palette.onBackground)
+            .multilineTextAlignment(.leading)
+            .lineLimit(3)
+            .minimumScaleFactor(0.6)
+        if let logo, !failed {
+            RemoteImage(artwork: logo, contentMode: .fit, alignment: .bottomLeading, logo: .title) { failed in
+                if failed { text.frame(maxHeight: .infinity, alignment: .bottom) }
+            } onResult: { outcome in
+                failed = outcome != .loaded
+            }
+            .frame(maxWidth: maxWidth, minHeight: maxHeight / 2, maxHeight: maxHeight)
+            .accessibilityElement()
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(.isHeader)
+        } else {
+            text
+        }
+    }
+}
