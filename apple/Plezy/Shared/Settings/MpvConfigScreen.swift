@@ -97,7 +97,7 @@ private struct MpvConfigContent: View {
                         }
                     }
                 } header: {
-                    Text(mpv.presets)
+                    SettingsSectionHeader(mpv.presets)
                         .foregroundStyle(Palette.onSurfaceVariant)
                 } footer: {
                     if state.presets.isEmpty {
