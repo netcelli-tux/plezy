@@ -1,3 +1,4 @@
+import Nuke
 import SwiftUI
 import PlezyKit
 
@@ -23,7 +24,8 @@ import PlezyKit
 ///   profile at its bottom, whose menu holds Settings (no row of its own), which Always Keep Sidebar Open keeps shown;
 ///   the toolbar is compact (the window's `unifiedCompact` style) and holds navigation only.
 /// - Apple TV: the system sidebar (`sidebarAdaptable`), folded to the shown page's name at its top leading corner: the
-///   destinations but Libraries, Search last, then the libraries as iPad's sidebar lists them, each its own page.
+///   destinations but Libraries, Search first, then the libraries as iPad's sidebar lists them, each its own page. From
+///   tvOS 27 the open sidebar's head holds the running profile and the time (`TabSection` header).
 ///
 /// A stack with no top-level destination (the sign-in, the required profile picker, a `--dev-open` start on another
 /// screen) shows its screens without the chrome: the root switch between signing in and the running app. Offline, the
@@ -95,6 +97,8 @@ struct AppShell: View {
     @State private var libraryPicks = 0
     /// The tab view's own top safe area (`shellSafeTop`).
     @State private var shellSafeTop: CGFloat = 0
+    /// The running profile's avatar for the sidebar header, loaded with Nuke and rendered as a circle.
+    @State private var sidebarAvatar: UIImage?
     #endif
 
     init(app: AppModel) {
@@ -583,24 +587,61 @@ struct AppShell: View {
         let held = profileHeld(shell)
         let sidebarOnly = sidebarOnly(shell)
         let selection = selectionBinding(shell, screens: screens)
-        // The search role's tab is declared last (`destinationTab`), as Apple TV's is, the bar's trailing end.
+        // The search role's tab is declared last (`destinationTab`), the bar's trailing end.
+        let searchLast = searchRole != nil && shell.destinations.contains(.search) && !held.contains(.search)
         #if os(tvOS)
-        let searchAtEnd = true
-        #else
-        let searchAtEnd = searchRole != nil
-        #endif
-        let searchLast = searchAtEnd && shell.destinations.contains(.search) && !held.contains(.search)
-        #if os(tvOS)
-        // Apple TV's sidebar lists the libraries themselves (`librarySections`): no Libraries row.
-        let rows = shell.destinations.filter { $0 != .libraries }
+        // Apple TV's sidebar starts with Search, as the TV app's does, and lists the libraries themselves
+        // (`librarySections`): no Libraries row.
+        let rows = shell.destinations.filter { $0 == .search } + shell.destinations.filter { $0 != .search && $0 != .libraries }
         #else
         let rows = shell.destinations
         #endif
         return TabView(selection: selection) {
+            #if os(tvOS)
+            // A section whose header is the running profile and the time, as the TV app's sidebar.
+            TabSection {
+                ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
+                    destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
+                }
+                if music.state.state.railItem {
+                    Tab(value: ShellTab.nowPlaying) {
+                        NowPlayingTabPage(music: music)
+                    } label: {
+                        Label(T.shared.music.nowPlaying, systemImage: "waveform")
+                    }
+                    .accessibilityIdentifier("nav.nowPlaying")
+                }
+                if app.cast.senderState.state.casting {
+                    Tab(value: ShellTab.casting) {
+                        CastTabPage(cast: app.cast)
+                    } label: {
+                        Label(T.shared.cast.title, systemImage: "airplayvideo")
+                    }
+                    .accessibilityIdentifier("nav.casting")
+                }
+                if searchLast {
+                    destinationTab(.search, role: searchRole, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
+                }
+            } header: {
+                let name = app.userMenu.now.active?.name ?? T.shared.profiles.sectionTitle
+                Label {
+                    TimelineView(.everyMinute) { context in
+                        (Text(name) + Text("  ") + Text(context.date, format: .dateTime.hour().minute()).foregroundColor(Palette.onSurfaceVariant))
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+                } icon: {
+                    Image(uiImage: sidebarAvatar ?? UIImage(systemName: "person.crop.circle.fill")!)
+                }
+                .foregroundStyle(Palette.onBackground)
+            }
+            if let libraries, shell.destinations.contains(.libraries) {
+                librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
+            }
+            #else
             ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
                 destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
             }
-            #if os(iOS)
             if let first = held.first {
                 Tab(value: ShellTab.profile) {
                     tabPage(held.contains(shell.selected) ? shell.selected : first, shell: shell, screens: screens, host: host, tab: .profile, held: held)
@@ -611,37 +652,10 @@ struct AppShell: View {
                 .accessibilityLabel(Text(T.shared.navigation.profileMenu(name: profileTitle)))
                 .accessibilityValue(Text(shell.offline ? T.shared.downloads.syncRuleOffline : ""))
             }
-            #endif
-            #if os(tvOS)
-            // A TV has no mini-player: while music plays, a Now Playing tab, whose page opens Now Playing.
-            if music.state.state.railItem {
-                Tab(value: ShellTab.nowPlaying) {
-                    NowPlayingTabPage(music: music)
-                } label: {
-                    Label(T.shared.music.nowPlaying, systemImage: "waveform")
-                }
-                .accessibilityIdentifier("nav.nowPlaying")
-            }
-            // A TV has no cast bar: while this device casts, a Casting tab with the controls.
-            if app.cast.senderState.state.casting {
-                Tab(value: ShellTab.casting) {
-                    CastTabPage(cast: app.cast)
-                } label: {
-                    Label(T.shared.cast.title, systemImage: "airplayvideo")
-                }
-                .accessibilityIdentifier("nav.casting")
-            }
-            #endif
             if searchLast {
                 destinationTab(.search, role: searchRole, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
             }
-            #if os(iOS)
-            // iPad's sidebar alone: iPhone's bar leaves what it has no place for to the profile's tab.
             if let libraries, shell.destinations.contains(.libraries), UIDevice.current.userInterfaceIdiom == .pad {
-                librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
-            }
-            #elseif os(tvOS)
-            if let libraries, shell.destinations.contains(.libraries) {
                 librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
             }
             #endif
@@ -664,6 +678,19 @@ struct AppShell: View {
         .environment(\.sidebarLibraryPicks, libraryPicks)
         .environment(\.shellSafeTop, shellSafeTop)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
+        .task(id: app.userMenu.now.active?.avatarUrl) {
+            guard let urlStr = app.userMenu.now.active?.avatarUrl, let url = URL(string: urlStr) else {
+                sidebarAvatar = nil
+                return
+            }
+            guard let full = try? await ImagePipeline.shared.image(for: url) else { return }
+            let side: CGFloat = 28
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+            sidebarAvatar = renderer.image { _ in
+                UIBezierPath(ovalIn: CGRect(origin: .zero, size: CGSize(width: side, height: side))).addClip()
+                full.draw(in: CGRect(origin: .zero, size: CGSize(width: side, height: side)))
+            }
+        }
         #endif
         // Made anew when the destinations change (offline, online again, Explore turned on): the bar's buttons for tabs
         // added to a shown tab view carry no accessibility identifiers, and Apple TV's bar kept its selection by index,
@@ -713,7 +740,7 @@ struct AppShell: View {
     /// other tabs, where the system's search field (Search's `searchable`) docks in the bar as the tab shows. Before
     /// iOS 26 the search tab is a tab like the others. On iPad the magnifying glass alone at the floating bar's trailing
     /// end, and the sidebar's last destination; Search's page keeps its own field (`SystemSearchField.shown`). None on
-    /// Apple TV, whose Search is declared last all the same (`tabs`).
+    /// Apple TV, whose Search is the sidebar's first row (`tabs`).
     @available(iOS 18, *)
     private static var searchRole: TabRole? {
         #if os(iOS)
@@ -1128,7 +1155,7 @@ extension TopLevelDestination {
     /// This destination's SF Symbol in the tab bar and the sidebar.
     var systemImage: String {
         switch self {
-        case .home: "house"
+        case .home: "play.house"
         case .libraries: "books.vertical"
         case .liveTv: "tv"
         case .downloads: "arrow.down.circle"
